@@ -84,6 +84,18 @@ class PPOPokerTrainer(BasePokerTrainer):
             deterministic_eval=(config.TRAINING_PHASE == 1)
         )
 
+        ppo_learner = PPO(
+            policy=policy_learner,
+            critic=critic_learner,
+            optim=AdamOptimizerFactory(lr=config.PPO_LEARNING_RATE),
+            gamma=config.PPO_GAMMA,
+            gae_lambda=config.PPO_GAE_LAMBDA,
+            vf_coef=config.PPO_VF_COEF,
+            ent_coef=config.PPO_ENT_COEF,
+            eps_clip=config.PPO_EPS_CLIP,
+            advantage_normalization=True
+        )
+
         # --- Ładowanie modelu bazowego dla Fazy 2 ---
         if self.training_phase == 2:
             if not self.base_model_path and not self.resume_path:
@@ -92,14 +104,28 @@ class PPOPokerTrainer(BasePokerTrainer):
             if self.base_model_path and not self.resume_path:
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
-                
-                if "algorithm_state" not in base_state:
-                    policy_learner.load_state_dict(base_state)
+
+                if "algorithm_state" in base_state:
+                    algo_state = base_state["algorithm_state"].copy()
+                    algo_state["_optimizers"] = ppo_learner.state_dict()["_optimizers"]
+                    ppo_learner.load_state_dict(algo_state, strict=True)
                 else:
-                    algo_state = base_state["algorithm_state"]
-                    if "_optimizers" in algo_state:
-                        del algo_state["_optimizers"]
-                    ppo_learner.load_state_dict(algo_state, strict=False)
+                    ppo_learner.policy.load_state_dict(base_state, strict=True)
+
+
+
+                # TODO: TYLKO DO WERYFIKACJI
+                if "algorithm_state" in base_state:
+                    expected = {k: v for k, v in base_state["algorithm_state"].items() if k != "_optimizers"}
+                    actual = {k: v for k, v in ppo_learner.state_dict().items() if k != "_optimizers"}
+                else:
+                    expected = base_state
+                    actual = ppo_learner.policy.state_dict()
+
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                print("Wagi ucznia są identyczne z wagami modelu bazowego.")
+
+
 
                 # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
@@ -120,18 +146,6 @@ class PPOPokerTrainer(BasePokerTrainer):
                         "Przy wznowieniu ze starego pliku wag podaj --start-step."
                     )
                 policy_learner.load_state_dict(resume_payload)
-
-        ppo_learner = PPO(
-            policy=policy_learner,
-            critic=critic_learner,
-            optim=AdamOptimizerFactory(lr=config.PPO_LEARNING_RATE),
-            gamma=config.PPO_GAMMA,
-            gae_lambda=config.PPO_GAE_LAMBDA,
-            vf_coef=config.PPO_VF_COEF,
-            ent_coef=config.PPO_ENT_COEF,
-            eps_clip=config.PPO_EPS_CLIP,
-            advantage_normalization=True
-        )
 
         if resume_payload is not None:
             if "algorithm_state" in resume_payload:

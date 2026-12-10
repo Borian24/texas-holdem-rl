@@ -103,14 +103,6 @@ class IQNPokerTrainer(BasePokerTrainer):
                     raise ValueError("Przy wznowieniu ze starego pliku wag podaj --start-step.")
                 policy_learner.load_state_dict(resume_payload)
 
-        algorithm = IQN(
-            policy=policy_learner,
-            optim=optim,
-            gamma=config.IQN_GAMMA,
-            n_step_return_horizon=config.IQN_N_STEP,
-            target_update_freq=config.IQN_TARGET_NET_UPDATE,
-        ).to(self.device)
-
         if self.training_phase == 2:
             if not self.base_model_path and not self.resume_path:
                 raise ValueError("Faza 2 wymaga podania --base-model (np. best.pth z Fazy 1).")
@@ -119,19 +111,27 @@ class IQNPokerTrainer(BasePokerTrainer):
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
                 
-                if "algorithm_state" not in base_state:
-                    policy_learner.load_state_dict(base_state)
-                else:
+                if "algorithm_state" in base_state:
                     algo_state = base_state["algorithm_state"]
-                    if "_optimizers" in algo_state:
-                        del algo_state["_optimizers"]
-                    policy_learner.load_state_dict(self.algo_state, strict=False)
+                    policy_state = {k.removeprefix("policy."): v for k, v in algo_state.items() if k.startswith("policy.")}
+                else:
+                    policy_state = base_state
+
+                policy_learner.load_state_dict(policy_state, strict=True)
 
                 # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
                 model_weights = extract_model_weights(policy_learner.state_dict())
                 self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
+
+        algorithm = IQN(
+            policy=policy_learner,
+            optim=optim,
+            gamma=config.IQN_GAMMA,
+            n_step_return_horizon=config.IQN_N_STEP,
+            target_update_freq=config.IQN_TARGET_NET_UPDATE,
+        ).to(self.device)
 
         if resume_payload is not None:
             if "algorithm_state" in resume_payload:
