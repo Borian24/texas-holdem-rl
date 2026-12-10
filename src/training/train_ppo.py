@@ -195,7 +195,11 @@ class PPOPokerTrainer(BasePokerTrainer):
             update_interval=1,
         )
 
+        historical_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
         def train_fn(epoch, env_step):
+            nonlocal next_historical_step
             global_step = self.starting_step + env_step
             writer.add_scalar(
                 "training/replay_buffer_size",
@@ -216,11 +220,11 @@ class PPOPokerTrainer(BasePokerTrainer):
                     self.train_envs.set_env_attr("latest_model_weights", actor_weights)
                     self.test_envs.set_env_attr("latest_model_weights", actor_weights)
                 
-                # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.PPO_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
+                    next_historical_step = (global_step // historical_interval + 1) * historical_interval
 
             if evaluation_due:
                 save_training_state(
