@@ -95,7 +95,11 @@ class PokerLearnerEnv(gym.Env):
 
         # Pamięć dla modeli Self-Play ---
         self.latest_model: nn.Module | None = None
-        self.historical_models: list[nn.Module] = []
+
+        self.historical_models: list[tuple[int, nn.Module]] = []
+        self.next_historical_model_id = 0
+        self.historical_opponents: dict[str, tuple[int, nn.Module]] = {}
+
         self.max_historical = getattr(config, "PHASE2_MAX_HISTORICAL_MODELS", 100)
 
         # Tianshou rozpoznaje maskowanie akcji po nazwach ``obs`` i ``mask``.
@@ -148,7 +152,9 @@ class PokerLearnerEnv(gym.Env):
         model.load_state_dict(model_state_dict)
         model.eval()
         
-        self.historical_models.append(model)
+        self.historical_models.append((self.next_historical_model_id, model))
+        self.next_historical_model_id += 1
+
         if len(self.historical_models) > self.max_historical:
             idx_to_remove = self._rng.integers(len(self.historical_models))
             self.historical_models.pop(idx_to_remove)
@@ -210,6 +216,14 @@ class PokerLearnerEnv(gym.Env):
             for agent in self.poker_env.possible_agents
             if agent != self.learner
         }
+
+        self.historical_opponents.clear()
+        for agent, style in self.opponent_styles.items():
+            if style == "historical_self":
+                if not self.historical_models:
+                    raise RuntimeError(f"Nie można przypisać modelu graczowi {agent}: pula historyczna jest pusta.")
+                index = self._rng.integers(len(self.historical_models))
+                self.historical_opponents[agent] = self.historical_models[index]
 
         # Button może sprawić, że pierwszy ruch turnieju należy do bota.
         # Te ruchy nie są osobnymi próbkami DQN, dlatego rozgrywamy je przed
@@ -312,17 +326,10 @@ class PokerLearnerEnv(gym.Env):
                     "przed rozpoczęciem zbierania danych (env_method)."
                 )
             return self._get_nn_action(self.latest_model, obs, mask)
-            
+
         if style == "historical_self":
-            if not self.historical_models:
-                raise RuntimeError(
-                    "Pula 'historical_self' jest pusta. Środowisko nie może wylosować "
-                    "historycznego przeciwnika."
-                )
-            # Losujemy jeden z modeli historycznych
-            idx = self._rng.integers(len(self.historical_models))
-            return self._get_nn_action(self.historical_models[idx], obs, mask)
-        # -----------------------------------------
+            _, model = self.historical_opponents[agent]
+            return self._get_nn_action(model, obs, mask)
 
         if style == "passive":
             # Check/call zachowuje pasywny charakter i jest preferowany zawsze,
