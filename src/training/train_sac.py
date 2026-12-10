@@ -129,9 +129,7 @@ class SACPokerTrainer(BasePokerTrainer):
                     sac_learner.load_state_dict(algo_state, strict=False)
 
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                self.test_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
@@ -142,11 +140,6 @@ class SACPokerTrainer(BasePokerTrainer):
                 sac_learner.load_state_dict(resume_payload["algorithm_state"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
-
-                if self.training_phase == 2:
-                    actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
@@ -193,13 +186,7 @@ class SACPokerTrainer(BasePokerTrainer):
 
             evaluation_due = global_step >= self.next_evaluation_step
 
-            if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
-                
+            if self.training_phase == 2: 
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
                 if global_step > 0 and global_step % config.SAC_FULL_STATE_INTERVAL_DECISIONS == 0:
                     actor_weights = extract_actor_weights(sac_learner.policy.state_dict())

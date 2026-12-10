@@ -35,10 +35,7 @@ PHASE1_OPPONENT_WEIGHTS = {
 }
 
 PHASE2_OPPONENT_WEIGHTS = {
-    "historical_self": 0.40,
-    "latest_self": 0.30,
-    "mixed": 0.20,
-    "passive": 0.10,
+    "historical_self": 1
 }
 PHASE2_MAX_HISTORICAL_MODELS = 100
 

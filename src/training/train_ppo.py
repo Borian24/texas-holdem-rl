@@ -103,9 +103,7 @@ class PPOPokerTrainer(BasePokerTrainer):
 
                 # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                self.test_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
@@ -150,12 +148,6 @@ class PPOPokerTrainer(BasePokerTrainer):
                 ppo_learner.load_state_dict(resume_payload["algorithm_state"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
-                
-                # Jeśli wznawiamy Fazę 2, musimy też rozesłać wagi wznowionego modelu do środowisk
-                if self.training_phase == 2:
-                    actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
@@ -214,12 +206,6 @@ class PPOPokerTrainer(BasePokerTrainer):
 
             # --- Aktualizacja przeciwników w Fazie 2 ---
             if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
-                
                 if global_step >= next_historical_step:
                     actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)

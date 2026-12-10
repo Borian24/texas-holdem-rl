@@ -72,7 +72,7 @@ class PokerLearnerEnv(gym.Env):
             supported = {"random", "passive", "mixed"}
         elif config.TRAINING_PHASE == 2:
             weights = dict(opponent_weights or config.PHASE2_OPPONENT_WEIGHTS)
-            supported = {"historical_self", "latest_self", "mixed", "passive"}
+            supported = {"historical_self"}
         else:
             raise ValueError(f"Nieobsługiwana faza: {config.TRAINING_PHASE}")
 
@@ -94,7 +94,6 @@ class PokerLearnerEnv(gym.Env):
         self.total_table_actions = 0
 
         # Pamięć dla modeli Self-Play ---
-        self.latest_model: nn.Module | None = None
 
         self.historical_models: list[tuple[int, nn.Module]] = []
         self.next_historical_model_id = 0
@@ -114,24 +113,6 @@ class PokerLearnerEnv(gym.Env):
         self.action_space = gym.spaces.Discrete(config.ACTION_SPACE)
 
     # --- METODY DLA SELF-PLAY ---
-    @property
-    def latest_model_weights(self) -> dict | None:
-        return None
-
-    @latest_model_weights.setter
-    def latest_model_weights(self, model_state_dict: dict) -> None:
-        if self.latest_model is None:
-            if self.algo_name == "iqn":
-                feature_net = PokerFeatureExtractor(state_shape=config.OBSERVATION_SIZE).to("cpu")
-                self.latest_model = ImplicitQuantileNetwork(
-                    preprocess_net=feature_net,
-                    action_shape=config.ACTION_SPACE,
-                    num_cosines=config.IQN_NUM_COSINES,
-                ).to("cpu")
-            else:
-                self.latest_model = MaskedActor().to("cpu")
-            self.latest_model.eval()
-        self.latest_model.load_state_dict(model_state_dict)
 
     @property
     def new_historical_model_weights(self) -> dict | None:
@@ -318,15 +299,6 @@ class PokerLearnerEnv(gym.Env):
         style = self.opponent_styles[agent]
 
         # --- Obsługa sieci neuronowych ---
-        if style == "latest_self":
-            if self.latest_model is None:
-                raise RuntimeError(
-                    "Środowisko zażądało akcji od 'latest_self', ale model nie został "
-                    "jeszcze załadowany. Upewnij się, że trener rozesłał wagi "
-                    "przed rozpoczęciem zbierania danych (env_method)."
-                )
-            return self._get_nn_action(self.latest_model, obs, mask)
-
         if style == "historical_self":
             _, model = self.historical_opponents[agent]
             return self._get_nn_action(model, obs, mask)

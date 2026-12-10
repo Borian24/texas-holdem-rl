@@ -129,9 +129,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
                 # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
                 model_weights = extract_model_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", model_weights)
                 self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
-                self.test_envs.set_env_attr("latest_model_weights", model_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
@@ -145,12 +143,6 @@ class IQNPokerTrainer(BasePokerTrainer):
                 saved_tau = int(resume_payload.get("epsilon_tau", config.IQN_EPS_TAU))
                 if saved_tau != self.epsilon_tau:
                     raise ValueError(f"Checkpoint korzystał z innego tau: {saved_tau:,}, obecnie {self.epsilon_tau:,}.")
-                
-                # Jeśli wznawiamy Fazę 2, musimy też rozesłać wagi wznowionego modelu do środowisk
-                if self.training_phase == 2:
-                    model_weights = extract_model_weights(algorithm.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", model_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", model_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
@@ -203,12 +195,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             ensure_finite_model(net_learner, global_step)
 
             if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    model_weights = extract_model_weights(algorithm.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", model_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", model_weights)
-                
+
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
                 if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
                     model_weights = extract_model_weights(algorithm.policy.state_dict())
