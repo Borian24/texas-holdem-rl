@@ -186,6 +186,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         def train_fn(epoch, env_step):
             global_step = self.starting_step + env_step
+            evaluation_due = global_step >= self.next_evaluation_step
             eps = get_current_epsilon(global_step, self.epsilon_tau)
             algorithm.policy.set_eps_training(eps)
 
@@ -195,14 +196,12 @@ class IQNPokerTrainer(BasePokerTrainer):
             ensure_finite_model(net_learner, global_step)
 
             if self.training_phase == 2:
-
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
                 if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
                     model_weights = extract_model_weights(algorithm.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
 
-            evaluation_due = global_step >= self.next_evaluation_step
             if evaluation_due:
                 save_training_state(
                     algorithm,
