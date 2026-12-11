@@ -17,12 +17,14 @@ from tianshou.algorithm.modelfree.sac import AutoAlpha
 from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_sac import SACEvaluator
 from models import MaskedActor, DiscreteActionCritic
 from paths import SAC_CHECKPOINT_DIR, sac_run_dir, tensorboard_run_dir
+
 
 from training.base_trainer import (
     BasePokerTrainer,
@@ -173,14 +175,9 @@ class SACPokerTrainer(BasePokerTrainer):
             exploration_noise=False,
         )
 
-        print("Zapełnianie bufora pierwszymi decyzjami ucznia (warm-up)...")
-        # W SAC nie ma epsilon-greedy. Nieustrenowana sieć zwraca w miarę jednorodne logity,
-        # a maskowanie w MaskedActor dba o to, by wybierać tylko legalne akcje.
-        train_collector.collect(
-            n_step=config.SAC_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
+        print("Zapełnianie bufora decyzjami próbkowanymi z polityki SAC...")
+        with policy_within_training_step(sac_learner.policy):
+            train_collector.collect(n_step=config.SAC_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         tensorboard_dir = tensorboard_run_dir("sac", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)

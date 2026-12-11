@@ -17,6 +17,7 @@ from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.discrete import ImplicitQuantileNetwork
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
@@ -188,13 +189,8 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         print("Zapełnianie bufora pierwszymi legalnymi decyzjami ucznia...")
         algorithm.policy.set_eps_training(1.0)
-        algorithm.policy.set_eps_inference(1.0)
-        train_collector.collect(
-            n_step=config.IQN_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
-        algorithm.policy.set_eps_inference(0.0)
+        with policy_within_training_step(algorithm.policy):
+            train_collector.collect(n_step=config.IQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         tensorboard_dir = tensorboard_run_dir("iqn", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)

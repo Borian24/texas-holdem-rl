@@ -15,12 +15,14 @@ from tianshou.algorithm.modelfree.dqn import DQN, DiscreteQLearningPolicy
 from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_dqn import DQNEvaluator
 from models import MaskedActor
 from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
+
 
 from training.base_trainer import (
     BasePokerTrainer,
@@ -175,17 +177,8 @@ class DQNPokerTrainer(BasePokerTrainer):
         # ignoruje maskę pokera. Zamiast tego ustawiamy epsilon=1: polityka DQN
         # losuje wtedy w 100%, ale wyłącznie spośród legalnych ruchów.
         dqn_learner.policy.set_eps_training(1.0)
-        # Warm-up odbywa się jeszcze przed wejściem trenera w kontekst
-        # ``training_step`` Tianshou. Dlatego na czas tej jednej kolekcji
-        # ustawiamy również epsilon inferencyjny, po czym natychmiast wracamy
-        # do deterministycznej ewaluacji.
-        dqn_learner.policy.set_eps_inference(1.0)
-        train_collector.collect(
-            n_step=config.DQN_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
-        dqn_learner.policy.set_eps_inference(0.0)
+        with policy_within_training_step(dqn_learner.policy):
+            train_collector.collect(n_step=config.DQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         # Każdy nazwany eksperyment ma osobny katalog zdarzeń. TensorBoard
         # zapisuje loss i statystyki Tianshou, a poniżej dokładamy epsilon,
