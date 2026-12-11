@@ -27,6 +27,7 @@ from environment import TexasHoldemTournament
 from models import MaskedActor, PokerFeatureExtractor
 from tianshou.utils.net.discrete import ImplicitQuantileNetwork
 import torch.nn as nn
+from io import BytesIO
 
 
 
@@ -114,12 +115,7 @@ class PokerLearnerEnv(gym.Env):
 
     # --- METODY DLA SELF-PLAY ---
 
-    @property
-    def new_historical_model_weights(self) -> dict | None:
-        return None
-
-    @new_historical_model_weights.setter
-    def new_historical_model_weights(self, model_state_dict: dict) -> None:
+    def _build_historical_model(self, model_state_dict: dict) -> nn.Module:
         if self.algo_name == "iqn":
             feature_net = PokerFeatureExtractor(state_shape=config.OBSERVATION_SIZE).to("cpu")
             model = ImplicitQuantileNetwork(
@@ -129,9 +125,18 @@ class PokerLearnerEnv(gym.Env):
             ).to("cpu")
         else:
             model = MaskedActor().to("cpu")
-            
-        model.load_state_dict(model_state_dict)
+
+        model.load_state_dict(model_state_dict, strict=True)
         model.eval()
+        return model
+
+    @property
+    def new_historical_model_weights(self) -> dict | None:
+        return None
+
+    @new_historical_model_weights.setter
+    def new_historical_model_weights(self, model_state_dict: dict) -> None:
+        model = self._build_historical_model(model_state_dict)
         
         self.historical_models.append((self.next_historical_model_id, model))
         self.next_historical_model_id += 1
@@ -139,6 +144,35 @@ class PokerLearnerEnv(gym.Env):
         if len(self.historical_models) > self.max_historical:
             idx_to_remove = self._rng.integers(len(self.historical_models))
             self.historical_models.pop(idx_to_remove)
+
+
+    @property
+    def historical_pool_state(self) -> bytes:
+        members = [(model_id, model.state_dict()) for model_id, model in self.historical_models]
+        state = {"members": members, "next_id": self.next_historical_model_id}
+
+        with BytesIO() as buffer:
+            torch.save(state, buffer)
+            return buffer.getvalue()
+
+    @historical_pool_state.setter
+    def historical_pool_state(self, data: bytes) -> None:
+        with BytesIO(data) as buffer:
+            state = torch.load(buffer, map_location="cpu", weights_only=True)
+
+        members = state["members"]
+        next_id = state["next_id"]
+        ids = [model_id for model_id, _ in members]
+
+        if not members or len(members) > self.max_historical:
+            raise ValueError("Rozmiar zapisanej puli historycznej jest niezgodny z konfiguracją.")
+        if len(set(ids)) != len(ids) or min(ids) < 0 or next_id <= max(ids):
+            raise ValueError("Checkpoint zawiera niepoprawne identyfikatory modeli historycznych.")
+
+        restored = [(model_id, self._build_historical_model(weights)) for model_id, weights in members]
+        self.historical_models = restored
+        self.next_historical_model_id = next_id
+    
 
     def _get_nn_action(self, model: nn.Module, obs: np.ndarray, mask: np.ndarray) -> int:
         with torch.no_grad():

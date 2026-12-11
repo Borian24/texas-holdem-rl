@@ -168,6 +168,35 @@ class BasePokerTrainer:
         self.train_envs = SubprocVectorEnv(train_factories)
         self.test_envs = SubprocVectorEnv(test_factories)
 
+
+    def save_training_checkpoint(self, algorithm, env_step, path, **kwargs):
+        if self.training_phase == 2:
+            kwargs["historical_pools"] = {
+                "train": self.train_envs.get_env_attr("historical_pool_state"),
+                "test": self.test_envs.get_env_attr("historical_pool_state"),
+            }
+
+        save_training_state(algorithm, env_step, path, **kwargs)
+
+    def restore_historical_pools(self, payload):
+        pools = payload.get("historical_pools")
+        if pools is None:
+            raise ValueError(
+                "Ten checkpoint nie zawiera historycznej puli przeciwników. "
+                "Nie można odtworzyć fazy 2 przez --resume. "
+                "Aby rozpocząć nowy przebieg z tymi wagami, użyj --base-model."
+            )
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            if name not in pools or len(pools[name]) != len(envs):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(pools[name]):
+                envs.set_env_attr("historical_pool_state", state, id=worker_id)
+
+
     @property
     def phase_name(self) -> str:
         """Jednolita nazwa działa zarówno dla fazy `1`, jak i późniejszych nazw."""

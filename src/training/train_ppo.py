@@ -25,7 +25,6 @@ from paths import PPO_CHECKPOINT_DIR, tensorboard_run_dir
 
 from training.base_trainer import (
     BasePokerTrainer,
-    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,
@@ -177,6 +176,15 @@ class PPOPokerTrainer(BasePokerTrainer):
         if self.training_phase not in [1, 2]:
             raise NotImplementedError(f"Nieobsługiwana faza PPO: {self.training_phase}")
 
+        if self.training_phase == 2 and resume_payload is not None:
+            if "algorithm_state" in resume_payload:
+                self.restore_historical_pools(resume_payload)
+            else:
+                weights = extract_actor_weights(ppo_learner.policy.state_dict())
+                self.train_envs.set_env_attr("new_historical_model_weights", weights)
+                self.test_envs.set_env_attr("new_historical_model_weights", weights)
+                print("Wznowienie z samych wag PPO: utworzono nową pulę z jednym modelem ucznia.")
+
         # Kolektory
         buffer = VectorReplayBuffer(config.PPO_BUFFER_SIZE, len(self.train_envs))
         train_collector = Collector(
@@ -227,7 +235,7 @@ class PPOPokerTrainer(BasePokerTrainer):
                     next_historical_step = (global_step // historical_interval + 1) * historical_interval
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     ppo_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -240,7 +248,7 @@ class PPOPokerTrainer(BasePokerTrainer):
             )
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     ppo_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -251,7 +259,7 @@ class PPOPokerTrainer(BasePokerTrainer):
                 global_step > 0
                 and global_step % config.PPO_FULL_STATE_INTERVAL_DECISIONS == 0
             ):
-                save_training_state(
+                self.save_training_checkpoint(
                     ppo_learner,
                     global_step,
                     self.checkpoint_dir
@@ -300,7 +308,7 @@ class PPOPokerTrainer(BasePokerTrainer):
                 ppo_learner.policy.state_dict(),
                 self.checkpoint_dir / "latest.pth",
             )
-            save_training_state(
+            self.save_training_checkpoint(
                 ppo_learner,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -326,7 +334,7 @@ class PPOPokerTrainer(BasePokerTrainer):
             learner_policy=ppo_learner.policy,
             env_step=final_step,
         )
-        save_training_state(
+        self.save_training_checkpoint(
             ppo_learner,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",
