@@ -24,6 +24,7 @@ from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
 
 from training.base_trainer import (
     BasePokerTrainer,
+    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,

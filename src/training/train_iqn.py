@@ -138,8 +138,14 @@ class IQNPokerTrainer(BasePokerTrainer):
             if "algorithm_state" in resume_payload:
                 if resume_payload.get("step_unit") != "learner_decisions":
                     raise ValueError("Ten stan treningu pochodzi ze starego kolektora wieloagentowego.")
+
+                if "algorithm_iteration" not in resume_payload:
+                    raise ValueError("Checkpoint IQN nie zawiera licznika aktualizacji sieci docelowej.")
+
                 algorithm.load_state_dict(resume_payload["algorithm_state"])
+                algorithm._iter = int(resume_payload["algorithm_iteration"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
+
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
                 saved_tau = int(resume_payload.get("epsilon_tau", config.IQN_EPS_TAU))
                 if saved_tau != self.epsilon_tau:
