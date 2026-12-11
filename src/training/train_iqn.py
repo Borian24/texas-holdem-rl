@@ -117,10 +117,12 @@ class IQNPokerTrainer(BasePokerTrainer):
                 else:
                     policy_state = base_state
 
-                policy_learner.load_state_dict(policy_state, strict=True)
+                if self.resume_path is None:
+                    policy_learner.load_state_dict(policy_state, strict=True)
 
-                # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
-                model_weights = extract_model_weights(policy_learner.state_dict())
+                # Pierwszy historyczny przeciwnik otrzymuje wagi z pliku bazowego.
+                model_weights = extract_model_weights(policy_state)
+
                 self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
