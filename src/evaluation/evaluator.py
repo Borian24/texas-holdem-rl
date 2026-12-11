@@ -455,8 +455,8 @@ class BasePokerEvaluator:
         split = split_by_stage[stage]
 
         for tournament_index in range(self.num_tournaments):
-            # Cztery kolejne turnieje używają tego samego rozdania początkowego,
-            # lecz uczeń siedzi kolejno na każdym miejscu przy stole.
+            # Cztery turnieje w grupie mają wspólne ziarna rozdań. Uczeń zajmuje kolejno każde miejsce.
+            # Decyzje graczy, stacki i eliminacje mogą prowadzić do różnych przebiegów turnieju.
             group_id, seat = divmod(tournament_index, config.NUM_PLAYERS)
             learner = f"player_{seat}"
             tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, group_id)

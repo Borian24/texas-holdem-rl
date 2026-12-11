@@ -177,6 +177,8 @@ class BasePokerTrainer:
             "test": self.test_envs.get_env_attr("tournament_seed_state"),
         }
 
+        kwargs["run_seed"] = self.run_seed
+
         if self.training_phase == 2:
             kwargs["historical_pools"] = {
                 "train": self.train_envs.get_env_attr("historical_pool_state"),
