@@ -13,6 +13,7 @@ from tianshou.env import PettingZooEnv, SubprocVectorEnv
 import config
 from environment import TexasHoldemTournament
 from paths import DQN_CHECKPOINT_DIR, PPO_CHECKPOINT_DIR, ensure_output_directories
+from seeding import SEED_SCHEME_VERSION
 
 def configure_cpu_runtime() -> None:
     """Zapobiega przeciążeniu procesora przy wielu środowiskach."""
@@ -78,6 +79,7 @@ def save_training_state(
     """Zapisz stan algorytmu potrzebny do bezpiecznej kontynuacji treningu."""
     payload = {
         "format_version": 3,
+        "seed_scheme_version": SEED_SCHEME_VERSION,
         "step_unit": "learner_decisions",
         "algorithm_state": algorithm.state_dict(),
         "completed_env_steps": env_step,
@@ -184,6 +186,9 @@ class BasePokerTrainer:
         save_training_state(algorithm, env_step, path, **kwargs)
 
     def restore_tournament_seed_states(self, payload):
+        if payload.get("seed_scheme_version") != SEED_SCHEME_VERSION:
+            raise ValueError("Checkpoint używa innego schematu ziaren. Nie można odtworzyć jego sekwencji turniejów.")
+
         saved = payload.get("tournament_seed_states")
         if saved is None:
             raise ValueError("Checkpoint nie zawiera liczników turniejów workerów. Nie można odtworzyć kolejnych ziaren.")

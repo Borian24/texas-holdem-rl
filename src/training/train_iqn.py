@@ -24,6 +24,7 @@ from training.learner_environment import make_learner_env
 from evaluation.evaluator_iqn import IQNEvaluator
 from models import PokerFeatureExtractor
 from paths import iqn_run_dir, tensorboard_run_dir
+from seeding import derive_seed
 
 def extract_model_weights(policy_state_dict: dict) -> dict:
     """Wyciąga same wagi modelu z polityki IQN i przenosi je na CPU dla workerów."""
@@ -384,11 +385,11 @@ if __name__ == "__main__":
     checkpoint_dir = iqn_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="iqn")
         for worker_index in range(config.IQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="iqn")
         for worker_index in range(config.IQN_NUM_TEST_ENVS)
     ]
     
@@ -424,4 +425,5 @@ if __name__ == "__main__":
             epsilon_tau=args.epsilon_tau,
             base_model_path=args.base_model
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

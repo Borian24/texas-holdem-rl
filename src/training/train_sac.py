@@ -24,6 +24,7 @@ from training.learner_environment import make_learner_env
 from evaluation.evaluator_sac import SACEvaluator
 from models import MaskedActor, DiscreteActionCritic
 from paths import SAC_CHECKPOINT_DIR, sac_run_dir, tensorboard_run_dir
+from seeding import derive_seed
 
 
 from training.base_trainer import (
@@ -348,11 +349,11 @@ if __name__ == "__main__":
     checkpoint_dir = sac_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="sac")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="sac")
         for worker_index in range(config.SAC_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="sac")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="sac")
         for worker_index in range(config.SAC_NUM_TEST_ENVS)
     ]
     
@@ -386,4 +387,5 @@ if __name__ == "__main__":
             run_name=args.run_name,
             base_model_path=args.base_model
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

@@ -22,6 +22,7 @@ from training.learner_environment import make_learner_env
 from evaluation.evaluator_dqn import DQNEvaluator
 from models import MaskedActor
 from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
+from seeding import derive_seed
 
 
 from training.base_trainer import (
@@ -440,11 +441,11 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)
     checkpoint_dir = dqn_run_dir(args.run_name)
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="dqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="dqn")
         for worker_index in range(config.DQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="dqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="dqn")
         for worker_index in range(config.DQN_NUM_TEST_ENVS)
     ]
     print(
@@ -477,4 +478,5 @@ if __name__ == "__main__":
             run_name=args.run_name,
             epsilon_tau=args.epsilon_tau,
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

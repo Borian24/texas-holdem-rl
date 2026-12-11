@@ -28,6 +28,7 @@ from models import MaskedActor, PokerFeatureExtractor
 from tianshou.utils.net.discrete import ImplicitQuantileNetwork
 import torch.nn as nn
 from io import BytesIO
+from seeding import derive_seed
 
 
 
@@ -218,10 +219,9 @@ class PokerLearnerEnv(gym.Env):
         """Rozpocznij turniej i dojdź do pierwszej decyzji ucznia."""
         # Kolektor zwykle wywołuje reset bez seedu. Dla nazwanego eksperymentu
         # wyprowadzamy wtedy kolejny, deterministyczny seed dla każdego turnieju.
-        # Osobne fabryki nadają różne zakresy seedów poszczególnym workerom.
         effective_seed = seed
         if effective_seed is None and self._initial_seed is not None:
-            effective_seed = self._initial_seed + self._episode_number
+            effective_seed = derive_seed("worker-tournament", self._initial_seed, self._episode_number)
         self._episode_number += 1
 
         super().reset(seed=effective_seed)
@@ -229,7 +229,7 @@ class PokerLearnerEnv(gym.Env):
             # Jeden generator steruje doborem osobowości i losowymi decyzjami
             # botów. Jawny seed daje powtarzalny test; trening bez seedu nadal
             # korzysta z niezależnej entropii w każdym procesie środowiska.
-            self._rng = np.random.default_rng(effective_seed)
+            self._rng = np.random.default_rng(derive_seed("worker-opponents", effective_seed))
 
         self.poker_env.reset(seed=effective_seed, options=options)
         self.total_table_actions = 0

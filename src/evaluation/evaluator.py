@@ -25,6 +25,7 @@ from environment import TexasHoldemTournament
 from observation import schema
 from paths import evaluation_dir
 from evaluation.policy_action import select_policy_action
+from seeding import SEED_SCHEME_VERSION, derive_seed
 
 
 ACTION_NAMES = ("fold", "check_call", "raise_half", "raise_pot", "all_in")
@@ -130,6 +131,7 @@ class EvaluationResult:
     showdown_rate: float
     showdown_win_rate: float
     illegal_action_rate: float
+    seed_scheme_version: int = SEED_SCHEME_VERSION
     action_rates: dict[str, float] = field(default_factory=dict)
     actions_by_street: dict[str, dict[str, int]] = field(default_factory=dict)
     actions_by_hand_category: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -380,10 +382,10 @@ class BasePokerEvaluator:
                 step,
                 # Zestawy dostają rozłączne seedy, a kolejne checkpointy zawsze
                 # używają dokładnie tych samych zakresów.
-                seed_base + suite_index * 10_000,
+                seed_base,
                 learner_mode,
             )
-            for suite_index, suite in enumerate(suites)
+            for suite in suites
         ]
 
         if len(suites) > 1 and config.EVAL_NUM_WORKERS > 1:
@@ -415,10 +417,10 @@ class BasePokerEvaluator:
                     suite=suite,
                     stage=stage,
                     step=step,
-                    seed_base=seed_base + suite_index * 10_000,
+                    seed_base=seed_base,
                     learner_mode=learner_mode,
                 )
-                for suite_index, suite in enumerate(suites)
+                for suite in suites
             }
 
         if save_report:
@@ -440,13 +442,26 @@ class BasePokerEvaluator:
         learner_mode: str,
     ) -> EvaluationResult:
         accumulator = EvaluationAccumulator()
+        split_by_stage = {
+            "baseline_untrained": "validation",
+            "baseline_random": "validation",
+            "validation": "validation",
+            "final_last": "final",
+            "final_best": "final",
+            "manual": "manual",
+        }
+        if stage not in split_by_stage:
+            raise ValueError(f"Brak przypisania etapu {stage!r} do panelu ziaren ewaluacji.")
+        split = split_by_stage[stage]
 
         for tournament_index in range(self.num_tournaments):
             # Cztery kolejne turnieje używają tego samego rozdania początkowego,
             # lecz uczeń siedzi kolejno na każdym miejscu przy stole.
-            learner = f"player_{tournament_index % config.NUM_PLAYERS}"
-            tournament_seed = seed_base + tournament_index // config.NUM_PLAYERS
-            rng = np.random.default_rng(tournament_seed + 1_000_000)
+            group_id, seat = divmod(tournament_index, config.NUM_PLAYERS)
+            learner = f"player_{seat}"
+            tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, group_id)
+            rng = np.random.default_rng(derive_seed("eval-opponents", tournament_seed))
+
             opponents = self._opponents_for_tournament(suite, learner, rng)
             self.env.reset(seed=tournament_seed)
 
@@ -575,7 +590,7 @@ class BasePokerEvaluator:
         # Druga wersja raportu rozróżnia prawidłowe zakończenie po limicie
         # rozdań od awaryjnego limitu akcji. Nie dopisujemy nowych kolumn do
         # starego CSV, bo powstałby plik z niezgodnym nagłówkiem.
-        csv_path = self.report_dir / "evaluations_v2.csv"
+        csv_path = self.report_dir / "evaluations_v3.csv"
         rows = [result.csv_row() for result in results.values()]
         write_header = not csv_path.exists()
         with csv_path.open("a", newline="", encoding="utf-8") as csv_file:
