@@ -187,7 +187,14 @@ class SACPokerTrainer(BasePokerTrainer):
         self.tensorboard_writer = writer
         logger = TensorboardLogger(writer, training_interval=1_000, update_interval=1_000)
 
+        historical_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
             writer.add_scalar("training/replay_buffer_size", len(buffer), global_step=global_step)
 
@@ -199,10 +206,11 @@ class SACPokerTrainer(BasePokerTrainer):
 
             if self.training_phase == 2: 
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.SAC_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
+                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
             if evaluation_due:
                 self.save_training_checkpoint(
@@ -225,13 +233,15 @@ class SACPokerTrainer(BasePokerTrainer):
                     best_validation_score=self.best_validation_score,
                 )
 
-            if global_step > 0 and global_step % config.SAC_FULL_STATE_INTERVAL_DECISIONS == 0:
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
                 self.save_training_checkpoint(
                     sac_learner,
                     global_step,
-                    self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth",
+                    path,
                     best_validation_score=self.best_validation_score,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             pass

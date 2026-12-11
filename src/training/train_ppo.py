@@ -215,8 +215,11 @@ class PPOPokerTrainer(BasePokerTrainer):
         historical_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
         next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
 
+        checkpoint_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         def train_fn(epoch, env_step):
-            nonlocal next_historical_step
+            nonlocal next_historical_step, next_checkpoint_step
             global_step = self.starting_step + env_step
             writer.add_scalar(
                 "training/replay_buffer_size",
@@ -258,17 +261,10 @@ class PPOPokerTrainer(BasePokerTrainer):
                     best_validation_score=self.best_validation_score,
                 )
 
-            if (
-                global_step > 0
-                and global_step % config.PPO_FULL_STATE_INTERVAL_DECISIONS == 0
-            ):
-                self.save_training_checkpoint(
-                    ppo_learner,
-                    global_step,
-                    self.checkpoint_dir
-                    / f"training_state_step_{global_step:09d}.pth",
-                    best_validation_score=self.best_validation_score,
-                )
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(ppo_learner, global_step, path, best_validation_score=self.best_validation_score)
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             pass

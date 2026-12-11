@@ -199,8 +199,15 @@ class DQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
+        historical_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         # Funkcje trenujące z logiką DQN
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
             eps = phase_one_epsilon(global_step, self.epsilon_tau)
             dqn_learner.policy.set_eps_training(eps)
@@ -252,19 +259,15 @@ class DQNPokerTrainer(BasePokerTrainer):
             # Pełny, nienadpisywany stan co 10 epok pozwala wybrać konkretny
             # punkt startowy kolejnej fazy. Zapis następuje po ewaluacji, więc
             # zawiera również aktualny najlepszy wynik walidacyjny.
-            if (
-                global_step > 0
-                and global_step % config.DQN_FULL_STATE_INTERVAL_DECISIONS == 0
-            ):
-                self.save_training_checkpoint(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir
-                    / f"training_state_step_{global_step:09d}.pth",
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(dqn_learner,global_step,
+                    path,
                     best_validation_score=self.best_validation_score,
                     epsilon_tau=self.epsilon_tau,
                     epsilon=eps,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             dqn_learner.policy.set_eps_inference(0.0)

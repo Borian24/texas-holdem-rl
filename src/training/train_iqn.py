@@ -205,7 +205,15 @@ class IQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
+        historical_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+        
+
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
             evaluation_due = global_step >= self.next_evaluation_step
             eps = get_current_epsilon(global_step, self.epsilon_tau)
@@ -218,10 +226,11 @@ class IQNPokerTrainer(BasePokerTrainer):
 
             if self.training_phase == 2:
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     model_weights = extract_model_weights(algorithm.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
+                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
             if evaluation_due:
                 self.save_training_checkpoint(
@@ -248,15 +257,17 @@ class IQNPokerTrainer(BasePokerTrainer):
                     epsilon=eps,
                 )
 
-            if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
                 self.save_training_checkpoint(
                     algorithm,
                     global_step,
-                    self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth",
+                    path,
                     best_validation_score=self.best_validation_score,
                     epsilon_tau=self.epsilon_tau,
                     epsilon=eps,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             algorithm.policy.set_eps_inference(0.0)
