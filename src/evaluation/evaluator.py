@@ -24,6 +24,7 @@ import config
 from environment import TexasHoldemTournament
 from observation import schema
 from paths import evaluation_dir
+from evaluation.policy_action import select_policy_action
 
 
 ACTION_NAMES = ("fold", "check_call", "raise_half", "raise_pot", "all_in")
@@ -469,9 +470,6 @@ class BasePokerEvaluator:
                     )
                     legal = 0 <= action < len(mask) and bool(mask[action])
                     accumulator.record_action(obs, action, legal)
-                    if not legal:
-                        # Błędna akcja jest raportowana, ale turniej trwa dalej.
-                        action = int(rng.choice(legal_actions))
                 else:
                     action = self._opponent_action(
                         opponents[agent],
@@ -512,19 +510,7 @@ class BasePokerEvaluator:
 
     @staticmethod
     def _policy_action(policy, observation: np.ndarray, mask: np.ndarray) -> int:
-        batch = Batch(
-            obs=Batch(
-                observation=np.expand_dims(observation, axis=0),
-                action_mask=np.expand_dims(mask, axis=0),
-            ),
-            info={},
-        )
-        with torch.inference_mode():
-            result = policy(batch)
-        action = result.act[0]
-        if isinstance(action, torch.Tensor):
-            action = action.detach().cpu().item()
-        return int(action)
+        return select_policy_action(policy, observation, mask)
 
     @staticmethod
     def _opponents_for_tournament(
