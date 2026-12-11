@@ -113,6 +113,18 @@ class PokerLearnerEnv(gym.Env):
         )
         self.action_space = gym.spaces.Discrete(config.ACTION_SPACE)
 
+    @property
+    def tournament_seed_state(self) -> dict:
+        return {"initial_seed": self._initial_seed, "next_episode_number": self._episode_number}
+
+    @property
+    def next_episode_number(self) -> int:
+        return self._episode_number
+
+    @next_episode_number.setter
+    def next_episode_number(self, value: int) -> None:
+        self._episode_number = value
+
     # --- METODY DLA SELF-PLAY ---
 
     def _build_historical_model(self, model_state_dict: dict) -> nn.Module:

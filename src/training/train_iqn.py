@@ -168,6 +168,8 @@ class IQNPokerTrainer(BasePokerTrainer):
             else:
                 print("Wznowienie z samych wag IQN: nową pulę zainicjalizowano modelem z --base-model.")
 
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.IQN_BUFFER_SIZE, len(self.train_envs))

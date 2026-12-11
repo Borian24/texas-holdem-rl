@@ -24,7 +24,6 @@ from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
 
 from training.base_trainer import (
     BasePokerTrainer,
-    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,
@@ -149,6 +148,10 @@ class DQNPokerTrainer(BasePokerTrainer):
         if self.training_phase != 1:
             raise NotImplementedError(f"Nieobsługiwana faza DQN: {self.training_phase}")
 
+
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
+
         # Kolektory
         buffer = VectorReplayBuffer(config.DQN_BUFFER_SIZE, len(self.train_envs))
         train_collector = Collector(
@@ -219,7 +222,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             # pełnego interwału decyzji treningowych.
             evaluation_due = global_step >= self.next_evaluation_step
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     dqn_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -237,7 +240,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             # nowy najlepszy wynik. Pierwszy zapis powyżej pozostaje awaryjną
             # kopią na wypadek przerwania samej ewaluacji.
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     dqn_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -253,7 +256,7 @@ class DQNPokerTrainer(BasePokerTrainer):
                 global_step > 0
                 and global_step % config.DQN_FULL_STATE_INTERVAL_DECISIONS == 0
             ):
-                save_training_state(
+                self.save_training_checkpoint(
                     dqn_learner,
                     global_step,
                     self.checkpoint_dir
@@ -317,7 +320,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             
             eps = phase_one_epsilon(interrupted_step, self.epsilon_tau)
                 
-            save_training_state(
+            self.save_training_checkpoint(
                 dqn_learner,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -350,7 +353,7 @@ class DQNPokerTrainer(BasePokerTrainer):
         
         eps = phase_one_epsilon(final_step, self.epsilon_tau)
             
-        save_training_state(
+        self.save_training_checkpoint(
             dqn_learner,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",

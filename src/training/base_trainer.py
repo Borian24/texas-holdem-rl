@@ -170,6 +170,11 @@ class BasePokerTrainer:
 
 
     def save_training_checkpoint(self, algorithm, env_step, path, **kwargs):
+        kwargs["tournament_seed_states"] = {
+            "train": self.train_envs.get_env_attr("tournament_seed_state"),
+            "test": self.test_envs.get_env_attr("tournament_seed_state"),
+        }
+
         if self.training_phase == 2:
             kwargs["historical_pools"] = {
                 "train": self.train_envs.get_env_attr("historical_pool_state"),
@@ -177,6 +182,28 @@ class BasePokerTrainer:
             }
 
         save_training_state(algorithm, env_step, path, **kwargs)
+
+    def restore_tournament_seed_states(self, payload):
+        saved = payload.get("tournament_seed_states")
+        if saved is None:
+            raise ValueError("Checkpoint nie zawiera liczników turniejów workerów. Nie można odtworzyć kolejnych ziaren.")
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            current = envs.get_env_attr("tournament_seed_state")
+            if name not in saved or len(saved[name]) != len(current):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+            for worker_id, (old, new) in enumerate(zip(saved[name], current)):
+                if old["initial_seed"] != new["initial_seed"]:
+                    raise ValueError(f"Inne ziarno początkowe dla {name}[{worker_id}]. Sprawdź --seed i kolejność workerów.")
+                number = old["next_episode_number"]
+                if type(number) is not int or number < 0:
+                    raise ValueError(f"Niepoprawny licznik turniejów dla {name}[{worker_id}]: {number!r}.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(saved[name]):
+                envs.set_env_attr("next_episode_number", state["next_episode_number"], id=worker_id)
 
     def restore_historical_pools(self, payload):
         pools = payload.get("historical_pools")

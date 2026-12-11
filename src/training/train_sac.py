@@ -155,6 +155,9 @@ class SACPokerTrainer(BasePokerTrainer):
                 self.test_envs.set_env_attr("new_historical_model_weights", weights)
                 print("Wznowienie z samych wag SAC: utworzono nową pulę z jednym modelem ucznia.")
 
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
+
         # Kolektory
         buffer = VectorReplayBuffer(config.SAC_BUFFER_SIZE, len(self.train_envs))
         train_collector = Collector(
