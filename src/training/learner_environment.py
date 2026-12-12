@@ -27,6 +27,8 @@ from environment import TexasHoldemTournament
 from models import MaskedActor, PokerFeatureExtractor
 from tianshou.utils.net.discrete import ImplicitQuantileNetwork
 import torch.nn as nn
+from io import BytesIO
+from seeding import derive_seed
 
 
 
@@ -72,7 +74,7 @@ class PokerLearnerEnv(gym.Env):
             supported = {"random", "passive", "mixed"}
         elif config.TRAINING_PHASE == 2:
             weights = dict(opponent_weights or config.PHASE2_OPPONENT_WEIGHTS)
-            supported = {"historical_self", "latest_self", "mixed", "passive"}
+            supported = {"historical_self"}
         else:
             raise ValueError(f"Nieobsługiwana faza: {config.TRAINING_PHASE}")
 
@@ -94,8 +96,11 @@ class PokerLearnerEnv(gym.Env):
         self.total_table_actions = 0
 
         # Pamięć dla modeli Self-Play ---
-        self.latest_model: nn.Module | None = None
-        self.historical_models: list[nn.Module] = []
+
+        self.historical_models: list[tuple[int, nn.Module]] = []
+        self.next_historical_model_id = 0
+        self.historical_opponents: dict[str, tuple[int, nn.Module]] = {}
+
         self.max_historical = getattr(config, "PHASE2_MAX_HISTORICAL_MODELS", 100)
 
         # Tianshou rozpoznaje maskowanie akcji po nazwach ``obs`` i ``mask``.
@@ -109,32 +114,21 @@ class PokerLearnerEnv(gym.Env):
         )
         self.action_space = gym.spaces.Discrete(config.ACTION_SPACE)
 
+    @property
+    def tournament_seed_state(self) -> dict:
+        return {"initial_seed": self._initial_seed, "next_episode_number": self._episode_number}
+
+    @property
+    def next_episode_number(self) -> int:
+        return self._episode_number
+
+    @next_episode_number.setter
+    def next_episode_number(self, value: int) -> None:
+        self._episode_number = value
+
     # --- METODY DLA SELF-PLAY ---
-    @property
-    def latest_model_weights(self) -> dict | None:
-        return None
 
-    @latest_model_weights.setter
-    def latest_model_weights(self, model_state_dict: dict) -> None:
-        if self.latest_model is None:
-            if self.algo_name == "iqn":
-                feature_net = PokerFeatureExtractor(state_shape=config.OBSERVATION_SIZE).to("cpu")
-                self.latest_model = ImplicitQuantileNetwork(
-                    preprocess_net=feature_net,
-                    action_shape=config.ACTION_SPACE,
-                    num_cosines=config.IQN_NUM_COSINES,
-                ).to("cpu")
-            else:
-                self.latest_model = MaskedActor().to("cpu")
-            self.latest_model.eval()
-        self.latest_model.load_state_dict(model_state_dict)
-
-    @property
-    def new_historical_model_weights(self) -> dict | None:
-        return None
-
-    @new_historical_model_weights.setter
-    def new_historical_model_weights(self, model_state_dict: dict) -> None:
+    def _build_historical_model(self, model_state_dict: dict) -> nn.Module:
         if self.algo_name == "iqn":
             feature_net = PokerFeatureExtractor(state_shape=config.OBSERVATION_SIZE).to("cpu")
             model = ImplicitQuantileNetwork(
@@ -144,14 +138,54 @@ class PokerLearnerEnv(gym.Env):
             ).to("cpu")
         else:
             model = MaskedActor().to("cpu")
-            
-        model.load_state_dict(model_state_dict)
+
+        model.load_state_dict(model_state_dict, strict=True)
         model.eval()
+        return model
+
+    @property
+    def new_historical_model_weights(self) -> dict | None:
+        return None
+
+    @new_historical_model_weights.setter
+    def new_historical_model_weights(self, model_state_dict: dict) -> None:
+        model = self._build_historical_model(model_state_dict)
         
-        self.historical_models.append(model)
+        self.historical_models.append((self.next_historical_model_id, model))
+        self.next_historical_model_id += 1
+
         if len(self.historical_models) > self.max_historical:
             idx_to_remove = self._rng.integers(len(self.historical_models))
             self.historical_models.pop(idx_to_remove)
+
+
+    @property
+    def historical_pool_state(self) -> bytes:
+        members = [(model_id, model.state_dict()) for model_id, model in self.historical_models]
+        state = {"members": members, "next_id": self.next_historical_model_id}
+
+        with BytesIO() as buffer:
+            torch.save(state, buffer)
+            return buffer.getvalue()
+
+    @historical_pool_state.setter
+    def historical_pool_state(self, data: bytes) -> None:
+        with BytesIO(data) as buffer:
+            state = torch.load(buffer, map_location="cpu", weights_only=True)
+
+        members = state["members"]
+        next_id = state["next_id"]
+        ids = [model_id for model_id, _ in members]
+
+        if not members or len(members) > self.max_historical:
+            raise ValueError("Rozmiar zapisanej puli historycznej jest niezgodny z konfiguracją.")
+        if len(set(ids)) != len(ids) or min(ids) < 0 or next_id <= max(ids):
+            raise ValueError("Checkpoint zawiera niepoprawne identyfikatory modeli historycznych.")
+
+        restored = [(model_id, self._build_historical_model(weights)) for model_id, weights in members]
+        self.historical_models = restored
+        self.next_historical_model_id = next_id
+    
 
     def _get_nn_action(self, model: nn.Module, obs: np.ndarray, mask: np.ndarray) -> int:
         with torch.no_grad():
@@ -185,10 +219,9 @@ class PokerLearnerEnv(gym.Env):
         """Rozpocznij turniej i dojdź do pierwszej decyzji ucznia."""
         # Kolektor zwykle wywołuje reset bez seedu. Dla nazwanego eksperymentu
         # wyprowadzamy wtedy kolejny, deterministyczny seed dla każdego turnieju.
-        # Osobne fabryki nadają różne zakresy seedów poszczególnym workerom.
         effective_seed = seed
         if effective_seed is None and self._initial_seed is not None:
-            effective_seed = self._initial_seed + self._episode_number
+            effective_seed = derive_seed("worker-tournament", self._initial_seed, self._episode_number)
         self._episode_number += 1
 
         super().reset(seed=effective_seed)
@@ -196,7 +229,7 @@ class PokerLearnerEnv(gym.Env):
             # Jeden generator steruje doborem osobowości i losowymi decyzjami
             # botów. Jawny seed daje powtarzalny test; trening bez seedu nadal
             # korzysta z niezależnej entropii w każdym procesie środowiska.
-            self._rng = np.random.default_rng(effective_seed)
+            self._rng = np.random.default_rng(derive_seed("worker-opponents", effective_seed))
 
         self.poker_env.reset(seed=effective_seed, options=options)
         self.total_table_actions = 0
@@ -210,6 +243,14 @@ class PokerLearnerEnv(gym.Env):
             for agent in self.poker_env.possible_agents
             if agent != self.learner
         }
+
+        self.historical_opponents.clear()
+        for agent, style in self.opponent_styles.items():
+            if style == "historical_self":
+                if not self.historical_models:
+                    raise RuntimeError(f"Nie można przypisać modelu graczowi {agent}: pula historyczna jest pusta.")
+                index = self._rng.integers(len(self.historical_models))
+                self.historical_opponents[agent] = self.historical_models[index]
 
         # Button może sprawić, że pierwszy ruch turnieju należy do bota.
         # Te ruchy nie są osobnymi próbkami DQN, dlatego rozgrywamy je przed
@@ -304,25 +345,9 @@ class PokerLearnerEnv(gym.Env):
         style = self.opponent_styles[agent]
 
         # --- Obsługa sieci neuronowych ---
-        if style == "latest_self":
-            if self.latest_model is None:
-                raise RuntimeError(
-                    "Środowisko zażądało akcji od 'latest_self', ale model nie został "
-                    "jeszcze załadowany. Upewnij się, że trener rozesłał wagi "
-                    "przed rozpoczęciem zbierania danych (env_method)."
-                )
-            return self._get_nn_action(self.latest_model, obs, mask)
-            
         if style == "historical_self":
-            if not self.historical_models:
-                raise RuntimeError(
-                    "Pula 'historical_self' jest pusta. Środowisko nie może wylosować "
-                    "historycznego przeciwnika."
-                )
-            # Losujemy jeden z modeli historycznych
-            idx = self._rng.integers(len(self.historical_models))
-            return self._get_nn_action(self.historical_models[idx], obs, mask)
-        # -----------------------------------------
+            _, model = self.historical_opponents[agent]
+            return self._get_nn_action(model, obs, mask)
 
         if style == "passive":
             # Check/call zachowuje pasywny charakter i jest preferowany zawsze,

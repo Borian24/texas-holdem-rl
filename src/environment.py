@@ -16,6 +16,7 @@ from observation.state import (
     calculate_to_call,
     encode_base_observation,
 )
+from seeding import derive_seed
 
 action_mapping = {
     0: "fold",
@@ -175,26 +176,18 @@ class TexasHoldemTournament(AECEnv):
             "dealer_id": self.dealer_idx,
         }
 
+        hand_seed = None
+        if self._tournament_seed is not None:
+            hand_seed = derive_seed("hand", self._tournament_seed, self._hand_number)
+
         if needs_new_environment:
-            seed = (
-                self._tournament_seed + self._hand_number
-                if self._tournament_seed is not None
-                else None
-            )
-            self.rlcard_env = rlcard.make(
-                "no-limit-holdem",
-                config={**game_config, "seed": seed},
-            )
+            self.rlcard_env = rlcard.make("no-limit-holdem", config={**game_config, "seed": hand_seed})
             self._rlcard_player_count = num_active
             return
 
         self.rlcard_env.game.configure(game_config)
-        if self._tournament_seed is not None:
-            # Ewaluacja historycznie używała `seed + numer ręki`. Zachowujemy
-            # dokładnie tę sekwencję, aby stare i nowe checkpointy dostawały
-            # te same rozdania. Trening bez jawnego seedu pomija ten koszt i
-            # korzysta z ciągłego generatora istniejącej instancji.
-            self.rlcard_env.seed(self._tournament_seed + self._hand_number)
+        if hand_seed is not None:
+            self.rlcard_env.seed(hand_seed)
 
     def _street_contributions(self):
         """Zwróć faktyczne, a nie żądane przez RLCard, wpłaty na ulicy."""

@@ -3,7 +3,7 @@
 import json
 import torch
 import numpy as np
-from tianshou.data import Batch
+from evaluation.policy_action import select_policy_action
 
 # Algorytmy Tianshou
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
@@ -303,24 +303,8 @@ def record_tournament(seats_config, output_file="tournament_history.json"):
         if isinstance(agent, RuleBasedAgent):
             action = agent.get_action(action_mask, legal_actions)
         else:
-            # Agent RL (DQN, PPO, SAC, IQN)
-            obs_vec = observation['observation']
-            batch = Batch(
-                obs=Batch(
-                    observation=np.expand_dims(obs_vec, axis=0),
-                    action_mask=np.expand_dims(action_mask, axis=0)
-                ),
-                info={}
-            )
-            with torch.inference_mode():
-                result = agent(batch)
+            action = select_policy_action(agent, observation["observation"], action_mask)
             
-            action = int(result.act[0])
-            
-            # Weryfikacja bezpieczeństwa (awaryjny FOLD lub random)
-            if action_mask[action] == 0:
-                action = 0 if action_mask[0] == 1 else int(np.random.choice(legal_actions))
-
         board = [get_card_str(c) for c in env.rlcard_env.game.public_cards]
         pot = float(sum(p.in_chips for p in env.rlcard_env.game.players))
 

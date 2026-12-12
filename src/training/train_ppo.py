@@ -22,10 +22,10 @@ from evaluation.evaluator_ppo import PPOEvaluator
 from models import MaskedActor, Critic
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from paths import PPO_CHECKPOINT_DIR, tensorboard_run_dir
+from seeding import derive_seed
 
 from training.base_trainer import (
     BasePokerTrainer,
-    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,
@@ -84,6 +84,18 @@ class PPOPokerTrainer(BasePokerTrainer):
             deterministic_eval=(config.TRAINING_PHASE == 1)
         )
 
+        ppo_learner = PPO(
+            policy=policy_learner,
+            critic=critic_learner,
+            optim=AdamOptimizerFactory(lr=config.PPO_LEARNING_RATE),
+            gamma=config.PPO_GAMMA,
+            gae_lambda=config.PPO_GAE_LAMBDA,
+            vf_coef=config.PPO_VF_COEF,
+            ent_coef=config.PPO_ENT_COEF,
+            eps_clip=config.PPO_EPS_CLIP,
+            advantage_normalization=True
+        )
+
         # --- Ładowanie modelu bazowego dla Fazy 2 ---
         if self.training_phase == 2:
             if not self.base_model_path and not self.resume_path:
@@ -92,20 +104,32 @@ class PPOPokerTrainer(BasePokerTrainer):
             if self.base_model_path and not self.resume_path:
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
-                
-                if "algorithm_state" not in base_state:
-                    policy_learner.load_state_dict(base_state)
+
+                if "algorithm_state" in base_state:
+                    algo_state = base_state["algorithm_state"].copy()
+                    algo_state["_optimizers"] = ppo_learner.state_dict()["_optimizers"]
+                    ppo_learner.load_state_dict(algo_state, strict=True)
                 else:
-                    algo_state = base_state["algorithm_state"]
-                    if "_optimizers" in algo_state:
-                        del algo_state["_optimizers"]
-                    ppo_learner.load_state_dict(algo_state, strict=False)
+                    ppo_learner.policy.load_state_dict(base_state, strict=True)
+
+
+
+                # TODO: TYLKO DO WERYFIKACJI
+                if "algorithm_state" in base_state:
+                    expected = {k: v for k, v in base_state["algorithm_state"].items() if k != "_optimizers"}
+                    actual = {k: v for k, v in ppo_learner.state_dict().items() if k != "_optimizers"}
+                else:
+                    expected = base_state
+                    actual = ppo_learner.policy.state_dict()
+
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                print("Wagi ucznia są identyczne z wagami modelu bazowego.")
+
+
 
                 # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                self.test_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
@@ -123,18 +147,6 @@ class PPOPokerTrainer(BasePokerTrainer):
                     )
                 policy_learner.load_state_dict(resume_payload)
 
-        ppo_learner = PPO(
-            policy=policy_learner,
-            critic=critic_learner,
-            optim=AdamOptimizerFactory(lr=config.PPO_LEARNING_RATE),
-            gamma=config.PPO_GAMMA,
-            gae_lambda=config.PPO_GAE_LAMBDA,
-            vf_coef=config.PPO_VF_COEF,
-            ent_coef=config.PPO_ENT_COEF,
-            eps_clip=config.PPO_EPS_CLIP,
-            advantage_normalization=True
-        )
-
         if resume_payload is not None:
             if "algorithm_state" in resume_payload:
                 if resume_payload.get("step_unit") != "learner_decisions":
@@ -150,12 +162,6 @@ class PPOPokerTrainer(BasePokerTrainer):
                 ppo_learner.load_state_dict(resume_payload["algorithm_state"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
-                
-                # Jeśli wznawiamy Fazę 2, musimy też rozesłać wagi wznowionego modelu do środowisk
-                if self.training_phase == 2:
-                    actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
@@ -170,6 +176,18 @@ class PPOPokerTrainer(BasePokerTrainer):
 
         if self.training_phase not in [1, 2]:
             raise NotImplementedError(f"Nieobsługiwana faza PPO: {self.training_phase}")
+
+        if self.training_phase == 2 and resume_payload is not None:
+            if "algorithm_state" in resume_payload:
+                self.restore_historical_pools(resume_payload)
+            else:
+                weights = extract_actor_weights(ppo_learner.policy.state_dict())
+                self.train_envs.set_env_attr("new_historical_model_weights", weights)
+                self.test_envs.set_env_attr("new_historical_model_weights", weights)
+                print("Wznowienie z samych wag PPO: utworzono nową pulę z jednym modelem ucznia.")
+
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.PPO_BUFFER_SIZE, len(self.train_envs))
@@ -195,7 +213,14 @@ class PPOPokerTrainer(BasePokerTrainer):
             update_interval=1,
         )
 
+        historical_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         def train_fn(epoch, env_step):
+            nonlocal next_historical_step, next_checkpoint_step
             global_step = self.starting_step + env_step
             writer.add_scalar(
                 "training/replay_buffer_size",
@@ -210,20 +235,14 @@ class PPOPokerTrainer(BasePokerTrainer):
 
             # --- Aktualizacja przeciwników w Fazie 2 ---
             if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
-                
-                # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.PPO_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
+                    next_historical_step = (global_step // historical_interval + 1) * historical_interval
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     ppo_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -236,24 +255,17 @@ class PPOPokerTrainer(BasePokerTrainer):
             )
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     ppo_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
                     best_validation_score=self.best_validation_score,
                 )
 
-            if (
-                global_step > 0
-                and global_step % config.PPO_FULL_STATE_INTERVAL_DECISIONS == 0
-            ):
-                save_training_state(
-                    ppo_learner,
-                    global_step,
-                    self.checkpoint_dir
-                    / f"training_state_step_{global_step:09d}.pth",
-                    best_validation_score=self.best_validation_score,
-                )
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(ppo_learner, global_step, path, best_validation_score=self.best_validation_score)
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             pass
@@ -296,7 +308,7 @@ class PPOPokerTrainer(BasePokerTrainer):
                 ppo_learner.policy.state_dict(),
                 self.checkpoint_dir / "latest.pth",
             )
-            save_training_state(
+            self.save_training_checkpoint(
                 ppo_learner,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -322,7 +334,7 @@ class PPOPokerTrainer(BasePokerTrainer):
             learner_policy=ppo_learner.policy,
             env_step=final_step,
         )
-        save_training_state(
+        self.save_training_checkpoint(
             ppo_learner,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",
@@ -410,11 +422,11 @@ if __name__ == "__main__":
     checkpoint_dir = PPO_CHECKPOINT_DIR / args.run_name
     
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="ppo")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="ppo")
         for worker_index in range(config.PPO_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="ppo")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="ppo")
         for worker_index in range(config.PPO_NUM_TEST_ENVS)
     ]
     
@@ -446,4 +458,5 @@ if __name__ == "__main__":
             run_name=args.run_name,
             base_model_path=args.base_model
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

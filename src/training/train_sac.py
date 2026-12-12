@@ -17,12 +17,22 @@ from tianshou.algorithm.modelfree.sac import AutoAlpha
 from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_sac import SACEvaluator
 from models import MaskedActor, DiscreteActionCritic
 from paths import SAC_CHECKPOINT_DIR, sac_run_dir, tensorboard_run_dir
+from seeding import derive_seed
+
+
+from training.base_trainer import (
+    BasePokerTrainer,
+    single_training_process,
+    configure_cpu_runtime,
+    ensure_finite_model,
+)
 
 def extract_actor_weights(policy_state_dict: dict) -> dict:
     """Wyciąga same wagi Actora z polityki SAC i przenosi je na CPU dla workerów."""
@@ -31,14 +41,6 @@ def extract_actor_weights(policy_state_dict: dict) -> dict:
         for k, v in policy_state_dict.items() 
         if k.startswith("actor.")
     }
-
-from training.base_trainer import (
-    BasePokerTrainer,
-    save_training_state,
-    single_training_process,
-    configure_cpu_runtime,
-    ensure_finite_model,
-)
 
 RUN_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
 
@@ -129,9 +131,7 @@ class SACPokerTrainer(BasePokerTrainer):
                     sac_learner.load_state_dict(algo_state, strict=False)
 
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                self.test_envs.set_env_attr("latest_model_weights", actor_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
@@ -142,17 +142,24 @@ class SACPokerTrainer(BasePokerTrainer):
                 sac_learner.load_state_dict(resume_payload["algorithm_state"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
-
-                if self.training_phase == 2:
-                    actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
             interval = self.evaluation_interval_steps
             self.next_evaluation_step = (self.starting_step // interval + 1) * interval
             print(f"Wznowiono SAC od kroku {self.starting_step:,} z '{self.resume_path}'.")
+
+        if self.training_phase == 2 and resume_payload is not None:
+            if "algorithm_state" in resume_payload:
+                self.restore_historical_pools(resume_payload)
+            else:
+                weights = extract_actor_weights(sac_learner.policy.state_dict())
+                self.train_envs.set_env_attr("new_historical_model_weights", weights)
+                self.test_envs.set_env_attr("new_historical_model_weights", weights)
+                print("Wznowienie z samych wag SAC: utworzono nową pulę z jednym modelem ucznia.")
+
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.SAC_BUFFER_SIZE, len(self.train_envs))
@@ -169,21 +176,23 @@ class SACPokerTrainer(BasePokerTrainer):
             exploration_noise=False,
         )
 
-        print("Zapełnianie bufora pierwszymi decyzjami ucznia (warm-up)...")
-        # W SAC nie ma epsilon-greedy. Nieustrenowana sieć zwraca w miarę jednorodne logity,
-        # a maskowanie w MaskedActor dba o to, by wybierać tylko legalne akcje.
-        train_collector.collect(
-            n_step=config.SAC_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
+        print("Zapełnianie bufora decyzjami próbkowanymi z polityki SAC...")
+        with policy_within_training_step(sac_learner.policy):
+            train_collector.collect(n_step=config.SAC_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         tensorboard_dir = tensorboard_run_dir("sac", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)
         self.tensorboard_writer = writer
         logger = TensorboardLogger(writer, training_interval=1_000, update_interval=1_000)
 
+        historical_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
             writer.add_scalar("training/replay_buffer_size", len(buffer), global_step=global_step)
 
@@ -193,21 +202,16 @@ class SACPokerTrainer(BasePokerTrainer):
 
             evaluation_due = global_step >= self.next_evaluation_step
 
-            if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", actor_weights)
-                
+            if self.training_phase == 2: 
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.SAC_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
+                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     sac_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -220,20 +224,22 @@ class SACPokerTrainer(BasePokerTrainer):
             )
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     sac_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
                     best_validation_score=self.best_validation_score,
                 )
 
-            if global_step > 0 and global_step % config.SAC_FULL_STATE_INTERVAL_DECISIONS == 0:
-                save_training_state(
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(
                     sac_learner,
                     global_step,
-                    self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth",
+                    path,
                     best_validation_score=self.best_validation_score,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             pass
@@ -273,7 +279,7 @@ class SACPokerTrainer(BasePokerTrainer):
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(sac_learner.policy.state_dict(), interrupted_path)
             torch.save(sac_learner.policy.state_dict(), self.checkpoint_dir / "latest.pth")
-            save_training_state(
+            self.save_training_checkpoint(
                 sac_learner,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -290,7 +296,7 @@ class SACPokerTrainer(BasePokerTrainer):
         ensure_finite_model(actor, final_step)
         self.run_periodic_evaluation(env_step=final_step, learner_policy=sac_learner.policy)
         self.run_final_evaluation(learner_policy=sac_learner.policy, env_step=final_step)
-        save_training_state(
+        self.save_training_checkpoint(
             sac_learner,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",
@@ -343,11 +349,11 @@ if __name__ == "__main__":
     checkpoint_dir = sac_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="sac")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="sac")
         for worker_index in range(config.SAC_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="sac")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="sac")
         for worker_index in range(config.SAC_NUM_TEST_ENVS)
     ]
     
@@ -381,4 +387,5 @@ if __name__ == "__main__":
             run_name=args.run_name,
             base_model_path=args.base_model
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

@@ -17,12 +17,14 @@ from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.discrete import ImplicitQuantileNetwork
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_iqn import IQNEvaluator
 from models import PokerFeatureExtractor
 from paths import iqn_run_dir, tensorboard_run_dir
+from seeding import derive_seed
 
 def extract_model_weights(policy_state_dict: dict) -> dict:
     """Wyciąga same wagi modelu z polityki IQN i przenosi je na CPU dla workerów."""
@@ -34,7 +36,6 @@ def extract_model_weights(policy_state_dict: dict) -> dict:
 
 from training.base_trainer import (
     BasePokerTrainer,
-    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,
@@ -103,6 +104,30 @@ class IQNPokerTrainer(BasePokerTrainer):
                     raise ValueError("Przy wznowieniu ze starego pliku wag podaj --start-step.")
                 policy_learner.load_state_dict(resume_payload)
 
+        if self.training_phase == 2:
+            if not self.base_model_path and not self.resume_path:
+                raise ValueError("Faza 2 wymaga podania --base-model (np. best.pth z Fazy 1).")
+            
+            if self.base_model_path and (resume_payload is None or "algorithm_state" not in resume_payload):
+                print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
+                base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
+                
+                if "algorithm_state" in base_state:
+                    algo_state = base_state["algorithm_state"]
+                    policy_state = {k.removeprefix("policy."): v for k, v in algo_state.items() if k.startswith("policy.")}
+                else:
+                    policy_state = base_state
+
+                if self.resume_path is None:
+                    policy_learner.load_state_dict(policy_state, strict=True)
+
+                # Pierwszy historyczny przeciwnik otrzymuje wagi z pliku bazowego.
+                model_weights = extract_model_weights(policy_state)
+
+                self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
+                self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
+                print("Rozesłano model bazowy do przeciwników w środowiskach.")
+
         algorithm = IQN(
             policy=policy_learner,
             optim=optim,
@@ -111,52 +136,42 @@ class IQNPokerTrainer(BasePokerTrainer):
             target_update_freq=config.IQN_TARGET_NET_UPDATE,
         ).to(self.device)
 
-        if self.training_phase == 2:
-            if not self.base_model_path and not self.resume_path:
-                raise ValueError("Faza 2 wymaga podania --base-model (np. best.pth z Fazy 1).")
-            
-            if self.base_model_path:
-                print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
-                base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
-                
-                if "algorithm_state" not in base_state:
-                    policy_learner.load_state_dict(base_state)
-                else:
-                    algo_state = base_state["algorithm_state"]
-                    if "_optimizers" in algo_state:
-                        del algo_state["_optimizers"]
-                    policy_learner.load_state_dict(self.algo_state, strict=False)
-
-                # Rozsyłamy wagi do środowisk (Latest Self i pierwszy Historical Self)
-                model_weights = extract_model_weights(policy_learner.state_dict())
-                self.train_envs.set_env_attr("latest_model_weights", model_weights)
-                self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
-                self.test_envs.set_env_attr("latest_model_weights", model_weights)
-                self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
-                print("Rozesłano model bazowy do przeciwników w środowiskach.")
-
         if resume_payload is not None:
             if "algorithm_state" in resume_payload:
                 if resume_payload.get("step_unit") != "learner_decisions":
                     raise ValueError("Ten stan treningu pochodzi ze starego kolektora wieloagentowego.")
+
+                if "algorithm_iteration" not in resume_payload:
+                    raise ValueError("Checkpoint IQN nie zawiera licznika aktualizacji sieci docelowej.")
+
                 algorithm.load_state_dict(resume_payload["algorithm_state"])
+                algorithm._iter = int(resume_payload["algorithm_iteration"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
+
                 self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
                 saved_tau = int(resume_payload.get("epsilon_tau", config.IQN_EPS_TAU))
                 if saved_tau != self.epsilon_tau:
                     raise ValueError(f"Checkpoint korzystał z innego tau: {saved_tau:,}, obecnie {self.epsilon_tau:,}.")
-                
-                # Jeśli wznawiamy Fazę 2, musimy też rozesłać wagi wznowionego modelu do środowisk
-                if self.training_phase == 2:
-                    model_weights = extract_model_weights(algorithm.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", model_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", model_weights)
             else:
                 self.starting_step = int(self.requested_start_step)
 
             interval = self.evaluation_interval_steps
             self.next_evaluation_step = (self.starting_step // interval + 1) * interval
             print(f"Wznowiono IQN od kroku {self.starting_step:,} z '{self.resume_path}'.")
+
+        if self.training_phase == 2 and resume_payload is not None:
+            if "algorithm_state" in resume_payload:
+                self.restore_historical_pools(resume_payload)
+            elif self.base_model_path is None:
+                weights = extract_model_weights(algorithm.policy.state_dict())
+                self.train_envs.set_env_attr("new_historical_model_weights", weights)
+                self.test_envs.set_env_attr("new_historical_model_weights", weights)
+                print("Wznowienie z samych wag IQN: utworzono nową pulę z jednym modelem ucznia.")
+            else:
+                print("Wznowienie z samych wag IQN: nową pulę zainicjalizowano modelem z --base-model.")
+
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.IQN_BUFFER_SIZE, len(self.train_envs))
@@ -175,13 +190,8 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         print("Zapełnianie bufora pierwszymi legalnymi decyzjami ucznia...")
         algorithm.policy.set_eps_training(1.0)
-        algorithm.policy.set_eps_inference(1.0)
-        train_collector.collect(
-            n_step=config.IQN_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
-        algorithm.policy.set_eps_inference(0.0)
+        with policy_within_training_step(algorithm.policy):
+            train_collector.collect(n_step=config.IQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         tensorboard_dir = tensorboard_run_dir("iqn", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)
@@ -192,8 +202,17 @@ class IQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
+        historical_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+        
+
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
+            evaluation_due = global_step >= self.next_evaluation_step
             eps = get_current_epsilon(global_step, self.epsilon_tau)
             algorithm.policy.set_eps_training(eps)
 
@@ -203,21 +222,15 @@ class IQNPokerTrainer(BasePokerTrainer):
             ensure_finite_model(net_learner, global_step)
 
             if self.training_phase == 2:
-                # Co ewaluację aktualizujemy "Latest Self"
-                if evaluation_due:
-                    model_weights = extract_model_weights(algorithm.policy.state_dict())
-                    self.train_envs.set_env_attr("latest_model_weights", model_weights)
-                    self.test_envs.set_env_attr("latest_model_weights", model_weights)
-                
                 # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
+                if global_step >= next_historical_step:
                     model_weights = extract_model_weights(algorithm.policy.state_dict())
                     self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
                     self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
+                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
-            evaluation_due = global_step >= self.next_evaluation_step
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     algorithm,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -232,7 +245,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             )
 
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     algorithm,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -241,15 +254,17 @@ class IQNPokerTrainer(BasePokerTrainer):
                     epsilon=eps,
                 )
 
-            if global_step > 0 and global_step % config.IQN_FULL_STATE_INTERVAL_DECISIONS == 0:
-                save_training_state(
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(
                     algorithm,
                     global_step,
-                    self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth",
+                    path,
                     best_validation_score=self.best_validation_score,
                     epsilon_tau=self.epsilon_tau,
                     epsilon=eps,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             algorithm.policy.set_eps_inference(0.0)
@@ -289,7 +304,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             torch.save(algorithm.policy.state_dict(), self.checkpoint_dir / "latest.pth")
             
             eps = get_current_epsilon(interrupted_step, self.epsilon_tau)
-            save_training_state(
+            self.save_training_checkpoint(
                 algorithm,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -310,7 +325,7 @@ class IQNPokerTrainer(BasePokerTrainer):
         self.run_final_evaluation(learner_policy=algorithm.policy, env_step=final_step)
         
         eps = get_current_epsilon(final_step, self.epsilon_tau)
-        save_training_state(
+        self.save_training_checkpoint(
             algorithm,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",
@@ -370,11 +385,11 @@ if __name__ == "__main__":
     checkpoint_dir = iqn_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="iqn")
         for worker_index in range(config.IQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="iqn")
         for worker_index in range(config.IQN_NUM_TEST_ENVS)
     ]
     
@@ -410,4 +425,5 @@ if __name__ == "__main__":
             epsilon_tau=args.epsilon_tau,
             base_model_path=args.base_model
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()

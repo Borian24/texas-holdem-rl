@@ -13,6 +13,7 @@ from tianshou.env import PettingZooEnv, SubprocVectorEnv
 import config
 from environment import TexasHoldemTournament
 from paths import DQN_CHECKPOINT_DIR, PPO_CHECKPOINT_DIR, ensure_output_directories
+from seeding import SEED_SCHEME_VERSION
 
 def configure_cpu_runtime() -> None:
     """Zapobiega przeciążeniu procesora przy wielu środowiskach."""
@@ -78,6 +79,7 @@ def save_training_state(
     """Zapisz stan algorytmu potrzebny do bezpiecznej kontynuacji treningu."""
     payload = {
         "format_version": 3,
+        "seed_scheme_version": SEED_SCHEME_VERSION,
         "step_unit": "learner_decisions",
         "algorithm_state": algorithm.state_dict(),
         "completed_env_steps": env_step,
@@ -167,6 +169,67 @@ class BasePokerTrainer:
             raise ValueError("Liczba fabryk testowych nie zgadza się z konfiguracją")
         self.train_envs = SubprocVectorEnv(train_factories)
         self.test_envs = SubprocVectorEnv(test_factories)
+
+
+    def save_training_checkpoint(self, algorithm, env_step, path, **kwargs):
+        kwargs["tournament_seed_states"] = {
+            "train": self.train_envs.get_env_attr("tournament_seed_state"),
+            "test": self.test_envs.get_env_attr("tournament_seed_state"),
+        }
+
+        kwargs["run_seed"] = self.run_seed
+
+        if self.training_phase == 2:
+            kwargs["historical_pools"] = {
+                "train": self.train_envs.get_env_attr("historical_pool_state"),
+                "test": self.test_envs.get_env_attr("historical_pool_state"),
+            }
+
+        save_training_state(algorithm, env_step, path, **kwargs)
+
+    def restore_tournament_seed_states(self, payload):
+        if payload.get("seed_scheme_version") != SEED_SCHEME_VERSION:
+            raise ValueError("Checkpoint używa innego schematu ziaren. Nie można odtworzyć jego sekwencji turniejów.")
+
+        saved = payload.get("tournament_seed_states")
+        if saved is None:
+            raise ValueError("Checkpoint nie zawiera liczników turniejów workerów. Nie można odtworzyć kolejnych ziaren.")
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            current = envs.get_env_attr("tournament_seed_state")
+            if name not in saved or len(saved[name]) != len(current):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+            for worker_id, (old, new) in enumerate(zip(saved[name], current)):
+                if old["initial_seed"] != new["initial_seed"]:
+                    raise ValueError(f"Inne ziarno początkowe dla {name}[{worker_id}]. Sprawdź --seed i kolejność workerów.")
+                number = old["next_episode_number"]
+                if type(number) is not int or number < 0:
+                    raise ValueError(f"Niepoprawny licznik turniejów dla {name}[{worker_id}]: {number!r}.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(saved[name]):
+                envs.set_env_attr("next_episode_number", state["next_episode_number"], id=worker_id)
+
+    def restore_historical_pools(self, payload):
+        pools = payload.get("historical_pools")
+        if pools is None:
+            raise ValueError(
+                "Ten checkpoint nie zawiera historycznej puli przeciwników. "
+                "Nie można odtworzyć fazy 2 przez --resume. "
+                "Aby rozpocząć nowy przebieg z tymi wagami, użyj --base-model."
+            )
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            if name not in pools or len(pools[name]) != len(envs):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(pools[name]):
+                envs.set_env_attr("historical_pool_state", state, id=worker_id)
+
 
     @property
     def phase_name(self) -> str:

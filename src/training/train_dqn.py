@@ -15,16 +15,18 @@ from tianshou.algorithm.modelfree.dqn import DQN, DiscreteQLearningPolicy
 from tianshou.trainer import OffPolicyTrainer, OffPolicyTrainerParams
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.utils import TensorboardLogger
+from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_dqn import DQNEvaluator
 from models import MaskedActor
 from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
+from seeding import derive_seed
+
 
 from training.base_trainer import (
     BasePokerTrainer,
-    save_training_state,
     single_training_process,
     configure_cpu_runtime,
     ensure_finite_model,
@@ -149,6 +151,10 @@ class DQNPokerTrainer(BasePokerTrainer):
         if self.training_phase != 1:
             raise NotImplementedError(f"Nieobsługiwana faza DQN: {self.training_phase}")
 
+
+        if resume_payload is not None and "algorithm_state" in resume_payload:
+            self.restore_tournament_seed_states(resume_payload)
+
         # Kolektory
         buffer = VectorReplayBuffer(config.DQN_BUFFER_SIZE, len(self.train_envs))
         train_collector = Collector(
@@ -172,17 +178,8 @@ class DQNPokerTrainer(BasePokerTrainer):
         # ignoruje maskę pokera. Zamiast tego ustawiamy epsilon=1: polityka DQN
         # losuje wtedy w 100%, ale wyłącznie spośród legalnych ruchów.
         dqn_learner.policy.set_eps_training(1.0)
-        # Warm-up odbywa się jeszcze przed wejściem trenera w kontekst
-        # ``training_step`` Tianshou. Dlatego na czas tej jednej kolekcji
-        # ustawiamy również epsilon inferencyjny, po czym natychmiast wracamy
-        # do deterministycznej ewaluacji.
-        dqn_learner.policy.set_eps_inference(1.0)
-        train_collector.collect(
-            n_step=config.DQN_BUFFER_WARMUP,
-            random=False,
-            reset_before_collect=True,
-        )
-        dqn_learner.policy.set_eps_inference(0.0)
+        with policy_within_training_step(dqn_learner.policy):
+            train_collector.collect(n_step=config.DQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
 
         # Każdy nazwany eksperyment ma osobny katalog zdarzeń. TensorBoard
         # zapisuje loss i statystyki Tianshou, a poniżej dokładamy epsilon,
@@ -196,8 +193,15 @@ class DQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
+        historical_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
+        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
+
+        checkpoint_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
+        next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
+
         # Funkcje trenujące z logiką DQN
         def train_fn(epoch, env_step):
+            nonlocal next_checkpoint_step, next_historical_step
             global_step = self.starting_step + env_step
             eps = phase_one_epsilon(global_step, self.epsilon_tau)
             dqn_learner.policy.set_eps_training(eps)
@@ -219,7 +223,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             # pełnego interwału decyzji treningowych.
             evaluation_due = global_step >= self.next_evaluation_step
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     dqn_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -237,7 +241,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             # nowy najlepszy wynik. Pierwszy zapis powyżej pozostaje awaryjną
             # kopią na wypadek przerwania samej ewaluacji.
             if evaluation_due:
-                save_training_state(
+                self.save_training_checkpoint(
                     dqn_learner,
                     global_step,
                     self.checkpoint_dir / "training_state_latest.pth",
@@ -249,19 +253,15 @@ class DQNPokerTrainer(BasePokerTrainer):
             # Pełny, nienadpisywany stan co 10 epok pozwala wybrać konkretny
             # punkt startowy kolejnej fazy. Zapis następuje po ewaluacji, więc
             # zawiera również aktualny najlepszy wynik walidacyjny.
-            if (
-                global_step > 0
-                and global_step % config.DQN_FULL_STATE_INTERVAL_DECISIONS == 0
-            ):
-                save_training_state(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir
-                    / f"training_state_step_{global_step:09d}.pth",
+            if global_step >= next_checkpoint_step:
+                path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
+                self.save_training_checkpoint(dqn_learner,global_step,
+                    path,
                     best_validation_score=self.best_validation_score,
                     epsilon_tau=self.epsilon_tau,
                     epsilon=eps,
                 )
+                next_checkpoint_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
 
         def test_fn(epoch, env_step):
             dqn_learner.policy.set_eps_inference(0.0)
@@ -317,7 +317,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             
             eps = phase_one_epsilon(interrupted_step, self.epsilon_tau)
                 
-            save_training_state(
+            self.save_training_checkpoint(
                 dqn_learner,
                 interrupted_step,
                 self.checkpoint_dir / "training_state_latest.pth",
@@ -350,7 +350,7 @@ class DQNPokerTrainer(BasePokerTrainer):
         
         eps = phase_one_epsilon(final_step, self.epsilon_tau)
             
-        save_training_state(
+        self.save_training_checkpoint(
             dqn_learner,
             final_step,
             self.checkpoint_dir / "training_state_final.pth",
@@ -441,11 +441,11 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)
     checkpoint_dir = dqn_run_dir(args.run_name)
     train_env_factories = [
-        partial(make_learner_env, args.seed + worker_index * 1_000_000, algo_name="dqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="dqn")
         for worker_index in range(config.DQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, args.seed + 100_000_000 + worker_index * 1_000_000, algo_name="dqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="dqn")
         for worker_index in range(config.DQN_NUM_TEST_ENVS)
     ]
     print(
@@ -478,4 +478,5 @@ if __name__ == "__main__":
             run_name=args.run_name,
             epsilon_tau=args.epsilon_tau,
         )
+        trainer.run_seed = args.seed
         trainer.setup_and_train()
