@@ -71,6 +71,9 @@ EVAL_FINAL_SEED = 90_260
 EVAL_NUM_WORKERS = 4
 EVAL_WORKER_TORCH_THREADS = 1
 
+EVAL_DEVICE = "cpu"
+EVAL_DETERMINISTIC_ALGORITHMS = True    # Dla pytorcha, TO NIE JEST deterministic_eval
+
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.
 BIG_BLIND = 2

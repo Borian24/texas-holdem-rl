@@ -12,6 +12,7 @@ import math
 import multiprocessing
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -50,7 +51,24 @@ MIXED_ACTION_WEIGHTS = np.asarray(config.MIXED_ACTION_WEIGHTS)
 PHASE1_OPPONENTS = tuple(config.PHASE1_OPPONENT_WEIGHTS)
 PHASE1_WEIGHTS = np.array(tuple(config.PHASE1_OPPONENT_WEIGHTS.values()))
 
+@contextmanager
+def evaluation_torch_context():
+    """Izoluje losowość i ustawienia obliczeń Torch na czas ewaluacji."""
+    previous_deterministic = torch.are_deterministic_algorithms_enabled()
+    previous_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    previous_threads = torch.get_num_threads()
 
+    with torch.random.fork_rng(devices=[]):
+        try:
+            torch.set_num_threads(config.EVAL_WORKER_TORCH_THREADS)
+            torch.use_deterministic_algorithms(config.EVAL_DETERMINISTIC_ALGORITHMS)
+            yield
+        finally:
+            torch.use_deterministic_algorithms(previous_deterministic, warn_only=previous_warn_only)
+            torch.set_num_threads(previous_threads)
+
+
+@evaluation_torch_context()
 def _evaluate_suite_in_worker(
     evaluator_class,
     num_tournaments: int,
@@ -70,7 +88,6 @@ def _evaluate_suite_in_worker(
     współdzielimy mutowalnego stanu turnieju, a seedy pozostają identyczne jak
     w wersji sekwencyjnej.
     """
-    torch.set_num_threads(config.EVAL_WORKER_TORCH_THREADS)
     evaluator = evaluator_class(
         num_tournaments=num_tournaments,
         model_path=model_path,
@@ -132,6 +149,10 @@ class EvaluationResult:
     showdown_win_rate: float
     illegal_action_rate: float
     seed_scheme_version: int = SEED_SCHEME_VERSION
+    evaluation_device: str = config.EVAL_DEVICE
+    deterministic_algorithms: bool = config.EVAL_DETERMINISTIC_ALGORITHMS
+    torch_threads: int = config.EVAL_WORKER_TORCH_THREADS
+    torch_version: str = str(torch.__version__)
     action_rates: dict[str, float] = field(default_factory=dict)
     actions_by_street: dict[str, dict[str, int]] = field(default_factory=dict)
     actions_by_hand_category: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -331,7 +352,10 @@ class BasePokerEvaluator:
         self.model_path = Path(model_path)
         self.baseline_model_path = Path(baseline_model_path) if baseline_model_path else None
         self.training_phase = training_phase
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.device = config.EVAL_DEVICE
+
+        if self.device != "cpu":
+            raise ValueError("Obecny protokół odtwarzalnej ewaluacji obsługuje wyłącznie CPU.")
         self.report_dir = Path(report_dir) if report_dir else evaluation_dir(self.algorithm_name)
         self.env = TexasHoldemTournament(
             num_players=config.NUM_PLAYERS,
@@ -342,6 +366,8 @@ class BasePokerEvaluator:
     def load_policy(self, path: Path | None = None):
         raise NotImplementedError("Podklasa musi zaimplementować ładowanie polityki")
 
+
+    @evaluation_torch_context()
     def evaluate(
         self,
         *,
@@ -461,6 +487,9 @@ class BasePokerEvaluator:
             learner = f"player_{seat}"
             tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, group_id)
             rng = np.random.default_rng(derive_seed("eval-opponents", tournament_seed))
+
+            policy_seed = derive_seed("eval-policy", tournament_seed, seat)
+            torch.random.default_generator.manual_seed(policy_seed)
 
             opponents = self._opponents_for_tournament(suite, learner, rng)
             self.env.reset(seed=tournament_seed)
