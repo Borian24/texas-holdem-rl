@@ -26,7 +26,7 @@ from placement import normalized_placement_score
 from environment import TexasHoldemTournament
 from observation import schema
 from paths import evaluation_dir
-from evaluation.policy_action import select_policy_action
+from evaluation.policy_action import resolve_inference_mode, select_policy_action
 from seeding import SEED_SCHEME_VERSION, derive_seed
 
 
@@ -82,6 +82,7 @@ def _evaluate_suite_in_worker(
     step: int,
     seed_base: int,
     learner_mode: str,
+    inference_mode: str,
 ) -> tuple[str, "EvaluationResult"]:
     """Policz jeden niezależny zestaw w osobnym procesie CPU.
 
@@ -95,6 +96,7 @@ def _evaluate_suite_in_worker(
         baseline_model_path=baseline_model_path,
         training_phase=training_phase,
         report_dir=report_dir,
+        inference_mode=inference_mode,
     )
     policy = evaluator.load_policy() if learner_mode == "model" else None
     baseline_policy = evaluator.load_policy(baseline_model_path) if suite == "baseline" else None
@@ -130,6 +132,10 @@ class EvaluationResult:
     checkpoint: str
     opponent_suite: str
     seed_base: int
+    training_phase: int | str
+    learner_mode: str
+    inference_mode: str
+    baseline_inference_mode: str | None
     tournaments: int
     completed_tournaments: int
     learner_eliminated_stops: int
@@ -344,6 +350,9 @@ class EvaluationAccumulator:
         opponent_suite: str,
         seed_base: int,
         tournaments: int,
+        training_phase: int | str,
+        learner_mode: str,
+        inference_mode: str,
     ) -> EvaluationResult:
         resolved_tournaments = len(self.finishing_positions)
         unresolved_tournaments = tournaments - resolved_tournaments
@@ -380,6 +389,10 @@ class EvaluationAccumulator:
             checkpoint=str(checkpoint),
             opponent_suite=opponent_suite,
             seed_base=seed_base,
+            training_phase=training_phase,
+            learner_mode=learner_mode,
+            inference_mode=inference_mode if learner_mode == "model" else "random",
+            baseline_inference_mode=inference_mode if opponent_suite == "baseline" else None,
             tournaments=tournaments,
             completed_tournaments=self.completed_tournaments,
             learner_eliminated_stops=self.learner_eliminated_stops,
@@ -446,11 +459,13 @@ class BasePokerEvaluator:
         baseline_model_path: str | Path | None = None,
         training_phase: int | str = config.TRAINING_PHASE,
         report_dir: str | Path | None = None,
+        inference_mode: str | None = None,
     ) -> None:
         self.num_tournaments = num_tournaments
         self.model_path = Path(model_path)
         self.baseline_model_path = Path(baseline_model_path) if baseline_model_path else None
         self.training_phase = training_phase
+        self.inference_mode = resolve_inference_mode(self.algorithm_name, inference_mode)
         self.device = config.EVAL_DEVICE
 
         if self.device != "cpu":
@@ -512,6 +527,7 @@ class BasePokerEvaluator:
                 # używają dokładnie tych samych zakresów.
                 seed_base,
                 learner_mode,
+                self.inference_mode,
             )
             for suite in suites
         ]
@@ -662,6 +678,9 @@ class BasePokerEvaluator:
             opponent_suite=suite,
             seed_base=seed_base,
             tournaments=self.num_tournaments,
+            training_phase=self.training_phase,
+            learner_mode=learner_mode,
+            inference_mode=self.inference_mode,
         )
 
     @staticmethod
@@ -742,7 +761,10 @@ class BasePokerEvaluator:
 
         # JSON zachowuje szczegółowe rozkłady ulic i kategorii układu, których
         # nie warto rozpychać na dziesiątki kolumn w głównym pliku CSV.
-        json_path = self.report_dir / f"{stage}_step_{step:09d}.json"
+        result_mode = next(iter(results.values())).inference_mode
+        report_name = f"{stage}_step_{step:09d}_{result_mode}"
+
+        json_path = self.report_dir / f"{report_name}.json"
         with json_path.open("w", encoding="utf-8") as json_file:
             json.dump(
                 {suite: asdict(result) for suite, result in results.items()},
@@ -757,6 +779,11 @@ class BasePokerEvaluator:
             "stage": stage,
             "step": step,
             "algorithm": self.algorithm_name,
+            "training_phase": self.training_phase,
+            "learner_mode": next(iter(results.values())).learner_mode,
+            "inference_mode": next(iter(results.values())).inference_mode,
+            "evaluation_device": self.device,
+            "deterministic_algorithms": config.EVAL_DETERMINISTIC_ALGORITHMS,
             "suites": list(results),
             "reward_mode": config.REWARD_MODE,
             "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
@@ -764,7 +791,7 @@ class BasePokerEvaluator:
             **asdict(summary),
         }
 
-        summary_path = self.report_dir / f"{stage}_step_{step:09d}_summary.json"
+        summary_path = self.report_dir / f"{report_name}_summary.json"
 
         with summary_path.open("w", encoding="utf-8") as file:
             json.dump(summary_payload, file, ensure_ascii=False, indent=2, allow_nan=False)

@@ -20,7 +20,7 @@ class SACEvaluator(BasePokerEvaluator):
             actor=actor,
             action_space=self.env.action_space("player_0"),
             observation_space=self.env.observation_space("player_0"),
-            deterministic_eval=(config.TRAINING_PHASE == 1), # Podczas ewaluacji wybieramy też z rozkładu bo inaczej by nie blefował (w pierwszej fazie niech tego nie robi)
+            deterministic_eval=(self.inference_mode == "deterministic"),
         )
         
         try:

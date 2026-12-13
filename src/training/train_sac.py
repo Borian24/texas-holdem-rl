@@ -90,7 +90,7 @@ class SACPokerTrainer(BasePokerTrainer):
             actor=actor,
             action_space=self.env.action_space,
             observation_space=self.env.observation_space,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(config.EVAL_INFERENCE_MODES["sac"] == "deterministic"),
         )
 
         resume_payload = None

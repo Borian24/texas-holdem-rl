@@ -187,6 +187,7 @@ class BasePokerTrainer:
             "test": self.test_envs.get_env_attr("tournament_seed_state"),
         }
 
+        kwargs["validation_inference_mode"] = config.EVAL_INFERENCE_MODES[self.algo_name]
         kwargs["run_seed"] = self.run_seed
 
         if self.training_phase == 2:
@@ -254,6 +255,7 @@ class BasePokerTrainer:
             "validation_suites": list(config.VALIDATION_SUITES),
             "validation_seed": config.EVAL_VALIDATION_SEED,
             "validation_tournaments": config.EVAL_TOURNAMENTS_PER_SUITE,
+            "validation_inference_mode": config.EVAL_INFERENCE_MODES[self.algo_name],
             "require_complete_validation": config.REQUIRE_COMPLETE_VALIDATION,
             "eval_max_hands": config.EVAL_MAX_HANDS_PER_MATCH,
             "eval_max_actions": config.EVAL_MAX_ACTIONS_PER_MATCH,

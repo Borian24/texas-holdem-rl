@@ -3,7 +3,7 @@
 import json
 import torch
 import numpy as np
-from evaluation.policy_action import select_policy_action
+from evaluation.policy_action import resolve_inference_mode, select_policy_action
 
 # Algorytmy Tianshou
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
@@ -80,6 +80,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
     if agent_type in ["passive", "aggressive", "mixed", "random"]:
         return RuleBasedAgent(agent_type, seed)
 
+    inference_mode = resolve_inference_mode(agent_type, agent_cfg.get("inference_mode"))
+
     # 2. Agenci RL (wymagają wczytania wag modelu)
     if agent_type == "dqn":
         net = MaskedActor(state_shape=config.OBSERVATION_SIZE, action_shape=config.ACTION_SPACE).to(device)
@@ -103,7 +105,7 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             action_space=action_space,
             observation_space=observation_space, 
             action_scaling=False,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(inference_mode == "deterministic")
         )
         policy_state = load_policy_state(path, device)
         policy.load_state_dict(policy_state, strict=True)
@@ -116,7 +118,7 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             actor=actor,
             action_space=action_space,
             observation_space=observation_space,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(inference_mode == "deterministic")
         )
         policy_state = load_policy_state(path, device)
         policy.load_state_dict(policy_state, strict=True)
