@@ -137,6 +137,7 @@ class SACPokerTrainer(BasePokerTrainer):
 
         if resume_payload is not None:
             if "algorithm_state" in resume_payload:
+                self._validate_experiment_config(resume_payload)
                 if resume_payload.get("step_unit") != "learner_decisions":
                     raise ValueError("Ten stan treningu pochodzi ze starego kolektora wieloagentowego.")
                 sac_learner.load_state_dict(resume_payload["algorithm_state"])

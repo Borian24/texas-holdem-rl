@@ -1,4 +1,5 @@
 from observation.schema import OBSERVATION_SIZE
+import math
 
 TRAINING_PHASE = 2
 TRAINING_DECISIONS_BY_PHASE = {
@@ -11,6 +12,26 @@ TRAINING_DECISIONS = TRAINING_DECISIONS_BY_PHASE[TRAINING_PHASE]
 ACTION_SPACE = 5                    # nie zmieniać
 STARTING_CHIPS = 200                # nie zmieniać
 NUM_PLAYERS = 4                     # nie zmieniać
+
+# FUNKCJA NAGRODY
+
+# Dostępne warianty:
+# "chip_only"       - nagroda wyłącznie za zmianę liczby żetonów
+# "chip_placement"  - zmiana liczby żetonów oraz nagroda za końcowe miejsce
+
+REWARD_MODE = "chip_placement"
+
+# Maksymalna bezwzględna wartość nagrody za miejsce.
+PLACEMENT_REWARD_WEIGHT = 3.0
+
+if REWARD_MODE not in {"chip_only", "chip_placement"}:
+    raise ValueError(f"Nieobsługiwany wariant nagrody: {REWARD_MODE}")
+
+if not math.isfinite(PLACEMENT_REWARD_WEIGHT) or PLACEMENT_REWARD_WEIGHT < 0:
+    raise ValueError("PLACEMENT_REWARD_WEIGHT musi być nieujemną, skończoną liczbą.")
+
+
+
 TORCH_NUM_THREADS = 1               # nie zmieniać
 TORCH_NUM_INTEROP_THREADS = 1       # nie zmieniać
 
@@ -211,6 +232,25 @@ if TRAINING_PHASE == 1:
 else:
     EVAL_SUITES = ("phase1_mix", "baseline")
 
-EVAL_MAX_HANDS_PER_MATCH = 100
+
+# KRYTERIUM WYBORU CHECKPOINTÓW
+CHECKPOINT_SELECTION_METRIC = "macro_nps"
+
+# Walidacja wykorzystywana do wyboru best.pth i rankingu Top-N.
+VALIDATION_SUITES = ("random", "passive", "mixed")      #TODO: będziemy mieć inne boty
+
+# Ewaluacja końcowa na osobnym panelu seedów.
+FINAL_EVAL_SUITES = ("random", "passive", "mixed", "phase1_mix")    #TODO: będziemy mieć inne boty
+
+if not VALIDATION_SUITES:
+    raise ValueError("Panel walidacyjny nie może być pusty.")
+
+if len(set(VALIDATION_SUITES)) != len(VALIDATION_SUITES):
+    raise ValueError("Panel walidacyjny zawiera powtarzające się zestawy przeciwników.")
+
+# Do rankingu dopuszczamy kompletne wyniki turniejowe.
+REQUIRE_COMPLETE_VALIDATION = True
+
+EVAL_MAX_HANDS_PER_MATCH = None
 EVAL_MAX_ACTIONS_PER_MATCH = 5_000
 

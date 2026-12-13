@@ -22,6 +22,7 @@ import torch
 from tianshou.data import Batch
 
 import config
+from placement import normalized_placement_score
 from environment import TexasHoldemTournament
 from observation import schema
 from paths import evaluation_dir
@@ -141,27 +142,36 @@ class EvaluationResult:
     decisions: int
     tournament_wins: int
     hand_wins: int
+    observed_hands: int
+    vpip_hands: int
+    pfr_hands: int
+    showdowns: int
+    showdown_wins: int
+    illegal_actions: int
     total_chip_delta: float
-    mean_chip_delta_per_tournament: float
-    mean_chip_delta_per_hand: float
-    bb_per_100: float
+    mean_chip_delta_per_tournament: float | None
+    mean_chip_delta_per_hand: float | None
+    bb_per_100: float | None
     tournament_win_rate: float | None
     tournament_win_rate_lower_bound: float | None
     tournament_win_rate_upper_bound: float | None
     average_finish: float | None
-    hand_win_rate: float
-    chip_delta_ci95: float
-    vpip: float
-    pfr: float
-    showdown_rate: float
-    showdown_win_rate: float
-    illegal_action_rate: float
+    normalized_placement_score: float | None
+    hand_win_rate: float | None
+    chip_delta_ci95: float | None
+    vpip: float | None
+    pfr: float | None
+    showdown_rate: float | None
+    showdown_win_rate: float | None
+    illegal_action_rate: float | None
     seed_scheme_version: int = SEED_SCHEME_VERSION
+    reward_mode: str = config.REWARD_MODE
+    placement_reward_weight: float = config.PLACEMENT_REWARD_WEIGHT
     evaluation_device: str = config.EVAL_DEVICE
     deterministic_algorithms: bool = config.EVAL_DETERMINISTIC_ALGORITHMS
     torch_threads: int = config.EVAL_WORKER_TORCH_THREADS
     torch_version: str = str(torch.__version__)
-    action_rates: dict[str, float] = field(default_factory=dict)
+    action_rates: dict[str, float | None] = field(default_factory=dict)
     actions_by_street: dict[str, dict[str, int]] = field(default_factory=dict)
     actions_by_hand_category: dict[str, dict[str, int]] = field(default_factory=dict)
 
@@ -173,9 +183,55 @@ class EvaluationResult:
             if key not in {"action_rates", "actions_by_street", "actions_by_hand_category"}
         }
         for action_name in ("fold", "check", "call", "raise_half", "raise_pot", "all_in"):
-            row[f"{action_name}_rate"] = self.action_rates.get(action_name, 0.0)
+            row[f"{action_name}_rate"] = self.action_rates.get(action_name)
         return row
 
+@dataclass(frozen=True)
+class EvaluationSummary:
+    macro_nps: float | None
+    worst_case_nps: float | None
+    nps_std: float | None
+    complete: bool
+    resolved_tournaments: int
+    total_tournaments: int
+
+
+def summarize_evaluation(results: dict[str, EvaluationResult], suites: tuple[str, ...]) -> EvaluationSummary:
+    """Agreguje wyniki zestawów przeciwników z jednakowymi wagami."""
+
+    if not suites or len(set(suites)) != len(suites):
+        raise ValueError("Lista zestawów ewaluacyjnych musi być niepusta i unikalna.")
+
+    missing = set(suites) - set(results)
+
+    if missing:
+        raise ValueError(f"Brak wyników dla zestawów: {sorted(missing)}")
+
+    selected = [results[suite] for suite in suites]
+
+    resolved = sum(result.resolved_tournaments for result in selected)
+    total = sum(result.tournaments for result in selected)
+
+    complete = all(result.tournaments > 0 and result.resolved_tournaments == result.tournaments for result in selected)
+
+    scores = [result.normalized_placement_score for result in selected]
+
+    if any(score is None for score in scores):
+        return EvaluationSummary(None, None, None, False, resolved, total)
+
+    values = np.asarray(scores, dtype=np.float64)
+
+    if not np.all(np.isfinite(values)) or np.any((values < 0) | (values > 1)):
+        raise ValueError("Nieprawidłowe wartości NPS w wynikach ewaluacji.")
+
+    return EvaluationSummary(
+        macro_nps=float(np.mean(values)),
+        worst_case_nps=float(np.min(values)),
+        nps_std=float(np.std(values, ddof=0)),
+        complete=complete,
+        resolved_tournaments=resolved,
+        total_tournaments=total,
+    )
 
 class EvaluationAccumulator:
     """Zbiera surowe zdarzenia, a po serii wylicza stabilne metryki."""
@@ -297,19 +353,23 @@ class EvaluationAccumulator:
         win_rate_lower_bound = self.tournament_wins / tournaments if tournaments else None
         win_rate_upper_bound = (self.tournament_wins + unresolved_tournaments) / tournaments if tournaments else None
         average_finish = float(np.mean(self.finishing_positions)) if resolved_tournaments else None
+        nps = normalized_placement_score(average_finish, config.NUM_PLAYERS) if average_finish is not None else None
         
         total_chip_delta = float(sum(self.chip_deltas))
-        chip_std = float(np.std(self.chip_deltas, ddof=1)) if tournaments > 1 else 0.0
-        ci95 = 1.96 * chip_std / math.sqrt(tournaments) if tournaments else 0.0
+
+        ci95 = None
+
+        if tournaments >= 2:
+            chip_std = float(np.std(self.chip_deltas, ddof=1))
+            ci95 = 1.96 * chip_std / math.sqrt(tournaments)
 
         action_rates = {
             action: _safe_ratio(count, self.decisions)
             for action, count in sorted(self.actions.items())
         }
-        # Wszystkie znane akcje występują w raporcie nawet wtedy, gdy model nie
-        # wybrał ich ani razu. Ułatwia to porównywanie kolejnych wierszy CSV.
+
         for action in ("fold", "check", "call", "raise_half", "raise_pot", "all_in"):
-            action_rates.setdefault(action, 0.0)
+            action_rates.setdefault(action, 0.0 if self.decisions else None)
 
         return EvaluationResult(
             stage=stage,
@@ -332,17 +392,21 @@ class EvaluationAccumulator:
             decisions=self.decisions,
             tournament_wins=self.tournament_wins,
             hand_wins=self.hand_wins,
+            observed_hands=self.observed_hands,
+            vpip_hands=self.vpip_hands,
+            pfr_hands=self.pfr_hands,
+            showdowns=self.showdowns,
+            showdown_wins=self.showdown_wins,
+            illegal_actions=self.illegal_actions,
             total_chip_delta=total_chip_delta,
             mean_chip_delta_per_tournament=_safe_ratio(total_chip_delta, tournaments),
             mean_chip_delta_per_hand=_safe_ratio(total_chip_delta, self.hands),
-            bb_per_100=100.0 * _safe_ratio(
-                total_chip_delta,
-                self.hands * config.BIG_BLIND,
-            ),
+            bb_per_100=_safe_ratio(100.0 * total_chip_delta, self.hands * config.BIG_BLIND),
             tournament_win_rate=tournament_win_rate,
             tournament_win_rate_lower_bound=win_rate_lower_bound,
             tournament_win_rate_upper_bound=win_rate_upper_bound,
             average_finish=average_finish,
+            normalized_placement_score=nps,
             hand_win_rate=_safe_ratio(self.hand_wins, self.hands),
             chip_delta_ci95=ci95,
             vpip=_safe_ratio(self.vpip_hands, self.observed_hands),
@@ -356,8 +420,9 @@ class EvaluationAccumulator:
         )
 
 
-def _safe_ratio(numerator: float, denominator: float) -> float:
-    return float(numerator / denominator) if denominator else 0.0
+def _safe_ratio(numerator: float, denominator: float) -> float | None:
+    """Zwraca None, gdy brak obserwacji potrzebnych do obliczenia wskaźnika."""
+    return float(numerator / denominator) if denominator > 0 else None
 
 
 def _nested_counters_to_dict(
@@ -512,11 +577,11 @@ class BasePokerEvaluator:
         split = split_by_stage[stage]
 
         for tournament_index in range(self.num_tournaments):
-            # Cztery turnieje w grupie mają wspólne ziarna rozdań. Uczeń zajmuje kolejno każde miejsce.
-            # Decyzje graczy, stacki i eliminacje mogą prowadzić do różnych przebiegów turnieju.
-            group_id, seat = divmod(tournament_index, config.NUM_PLAYERS)
+            # Każdy turniej otrzymuje własne ziarno. Uczeń równomiernie zmienia miejsca przy stole.
+            seat = tournament_index % config.NUM_PLAYERS
             learner = f"player_{seat}"
-            tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, group_id)
+
+            tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, tournament_index)
             rng = np.random.default_rng(derive_seed("eval-opponents", tournament_seed))
 
             policy_seed = derive_seed("eval-policy", tournament_seed, seat)
@@ -566,7 +631,7 @@ class BasePokerEvaluator:
                     stop_reason = "learner_eliminated"
                     break
 
-                if self.env.completed_hands >= config.EVAL_MAX_HANDS_PER_MATCH:
+                if config.EVAL_MAX_HANDS_PER_MATCH is not None and self.env.completed_hands >= config.EVAL_MAX_HANDS_PER_MATCH:
                     stop_reason = "hand_limit"
                     break
 
@@ -676,22 +741,57 @@ class BasePokerEvaluator:
                 indent=2,
             )
 
+        summary = summarize_evaluation(results, tuple(results))
+
+        summary_payload = {
+            "stage": stage,
+            "step": step,
+            "algorithm": self.algorithm_name,
+            "suites": list(results),
+            "reward_mode": config.REWARD_MODE,
+            "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
+            "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+            **asdict(summary),
+        }
+
+        summary_path = self.report_dir / f"{stage}_step_{step:09d}_summary.json"
+
+        with summary_path.open("w", encoding="utf-8") as file:
+            json.dump(summary_payload, file, ensure_ascii=False, indent=2, allow_nan=False)
+
     @staticmethod
     def _print_results(results: dict[str, EvaluationResult]) -> None:
         print("\n=== WYNIKI EWALUACJI ===")
 
         for suite, result in results.items():
+            nps = f"{result.normalized_placement_score:.4f}" if result.normalized_placement_score is not None else "n/d"
             win_rate = f"{result.tournament_win_rate:.1%}" if result.tournament_win_rate is not None else "n/d"
+            bb_per_100 = f"{result.bb_per_100:.2f}" if result.bb_per_100 is not None else "n/d"
             average_finish = f"{result.average_finish:.2f}" if result.average_finish is not None else "n/d"
             resolution_rate = f"{result.outcome_resolution_rate:.1%}" if result.outcome_resolution_rate is not None else "n/d"
 
             print(
-                f"{suite:12s} | {result.bb_per_100:8.2f} bb/100 | "
+                f"NPS {nps} | "
+                f"{suite:12s} | {bb_per_100:>8} bb/100 | "
                 f"WR {win_rate} | AVG place {average_finish} | "
                 f"W/L {result.tournament_wins}/{result.tournament_losses} | "
                 f"resolved {result.resolved_tournaments}/{result.tournaments} ({resolution_rate}) | "
                 f"completed {result.completed_tournaments}/{result.tournaments} | "
                 f"hands {result.hands} | decisions {result.decisions}"
             )
+
+        if results:
+            summary = summarize_evaluation(results, tuple(results))
+
+            if summary.macro_nps is not None:
+                print(
+                    f"\nMacro-NPS: {summary.macro_nps:.4f} | "
+                    f"Worst-case NPS: {summary.worst_case_nps:.4f} | "
+                    f"NPS SD: {summary.nps_std:.4f} | "
+                    f"Resolved: {summary.resolved_tournaments}/{summary.total_tournaments}"
+                )
+
+            if not summary.complete:
+                print("[UWAGA] Panel zawiera nierozstrzygnięte wyniki.")
 
         print()
