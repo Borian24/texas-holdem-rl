@@ -7,11 +7,13 @@ from tianshou.algorithm.optim import AdamOptimizerFactory
 from torch.distributions import Categorical
 from tianshou.algorithm.modelfree.ppo import PPO
 import config
+from pathlib import Path
+from checkpoints import load_policy_state
 
 class PPOEvaluator(BasePokerEvaluator):
     algorithm_name = "ppo"
 
-    def load_policy(self, path=None):
+    def load_policy(self, path: Path | None = None):
         if path is None:
             path = self.model_path
 
@@ -33,18 +35,19 @@ class PPOEvaluator(BasePokerEvaluator):
         )
         
         try:
-            policy.load_state_dict(torch.load(path, map_location=self.device, weights_only=True))
-            print(f"Załadowano model PPO: {self.model_path}")
+            policy_state = load_policy_state(path, self.device)
+            policy.load_state_dict(policy_state, strict=True)
             policy.eval()
+
+            print(f"Załadowano model {self.algorithm_name.upper()}: {path}")
             return policy
+
         except FileNotFoundError:
-            print(f"BŁĄD: Nie znaleziono pliku {self.model_path}.")
+            print(f"BŁĄD: Nie znaleziono pliku {path}.")
             return None
-        except RuntimeError as error:
-            print(
-                f"BŁĄD: Checkpoint {self.model_path} nie pasuje do aktualnej "
-                f"architektury ({config.OBSERVATION_SIZE} obserwacje): {error}"
-            )
+
+        except (RuntimeError, ValueError) as error:
+            print(f"BŁĄD: Nie udało się załadować modelu {self.algorithm_name.upper()} z {path}: {error}")
             return None
 
 if __name__ == "__main__":

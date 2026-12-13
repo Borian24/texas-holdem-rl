@@ -416,8 +416,14 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
         )
+
+        final_suites = config.FINAL_EVAL_SUITES
+
+        if self.training_phase == 2 and self.baseline_model_path is not None and "baseline" not in final_suites:
+            final_suites = (*final_suites, "baseline")
+
         final_results = evaluator.evaluate(
-            suites=config.FINAL_EVAL_SUITES,
+            suites=final_suites,
             stage="final_last",
             step=env_step,
             seed_base=config.EVAL_FINAL_SEED,
@@ -437,7 +443,7 @@ class BasePokerTrainer:
                 report_dir=self.evaluation_report_dir,
             )
             best_results = best_evaluator.evaluate(
-                suites=config.FINAL_EVAL_SUITES,
+                suites=final_suites,
                 stage="final_best",
                 step=env_step,
                 seed_base=config.EVAL_FINAL_SEED,

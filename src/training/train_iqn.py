@@ -25,6 +25,7 @@ from evaluation.evaluator_iqn import IQNEvaluator
 from models import PokerFeatureExtractor
 from paths import iqn_run_dir, tensorboard_run_dir
 from seeding import derive_seed
+from checkpoints import load_policy_state
 
 def extract_model_weights(policy_state_dict: dict) -> dict:
     """Wyciąga same wagi modelu z polityki IQN i przenosi je na CPU dla workerów."""
@@ -110,13 +111,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             
             if self.base_model_path and (resume_payload is None or "algorithm_state" not in resume_payload):
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
-                base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
-                
-                if "algorithm_state" in base_state:
-                    algo_state = base_state["algorithm_state"]
-                    policy_state = {k.removeprefix("policy."): v for k, v in algo_state.items() if k.startswith("policy.")}
-                else:
-                    policy_state = base_state
+                policy_state = load_policy_state(self.base_model_path, self.device)
 
                 if self.resume_path is None:
                     policy_learner.load_state_dict(policy_state, strict=True)

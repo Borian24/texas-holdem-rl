@@ -122,17 +122,17 @@ class SACPokerTrainer(BasePokerTrainer):
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
                 
-                if "algorithm_state" not in base_state:
-                    policy_learner.load_state_dict(base_state)
+                if "algorithm_state" in base_state:
+                    algo_state = base_state["algorithm_state"].copy()
+                    algo_state["_optimizers"] = sac_learner.state_dict()["_optimizers"]
+                    sac_learner.load_state_dict(algo_state, strict=True)
                 else:
-                    algo_state = base_state["algorithm_state"]
-                    if "_optimizers" in algo_state:
-                        del algo_state["_optimizers"]
-                    sac_learner.load_state_dict(algo_state, strict=False)
+                    sac_learner.policy.load_state_dict(base_state, strict=True)
 
                 actor_weights = extract_actor_weights(policy_learner.state_dict())
                 self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
+                
                 print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
         if resume_payload is not None:

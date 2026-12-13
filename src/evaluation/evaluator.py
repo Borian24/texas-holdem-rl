@@ -97,10 +97,13 @@ def _evaluate_suite_in_worker(
         report_dir=report_dir,
     )
     policy = evaluator.load_policy() if learner_mode == "model" else None
-    baseline_policy = evaluator.load_policy(baseline_model_path) if baseline_model_path else None
+    baseline_policy = evaluator.load_policy(baseline_model_path) if suite == "baseline" else None
 
     if learner_mode == "model" and policy is None:
-        raise RuntimeError(f"Nie udało się wczytać polityki z {model_path}")
+        raise RuntimeError(f"Nie udało się wczytać ocenianego modelu: {model_path}")
+
+    if suite == "baseline" and baseline_policy is None:
+        raise RuntimeError(f"Nie udało się wczytać modelu bazowego: {baseline_model_path}")
     result = evaluator._evaluate_suite(
         policy,
         baseline_policy=baseline_policy,
@@ -483,6 +486,9 @@ class BasePokerEvaluator:
         if unknown:
             raise ValueError(f"Nieznane zestawy ewaluacyjne: {sorted(unknown)}")
 
+        if "baseline" in suites and self.baseline_model_path is None:
+            raise ValueError("Ewaluacja baseline wymaga podania baseline_model_path.")
+
         if learner_mode not in {"model", "random"}:
             raise ValueError(f"Nieznany tryb badanego gracza: {learner_mode}")
 
@@ -529,9 +535,13 @@ class BasePokerEvaluator:
             # szybsze dla pojedynczego zestawu i stanowi lekki fallback dla
             # środowisk, w których procesy potomne są niedostępne.
             policy = self.load_policy() if learner_mode == "model" else None
-            baseline_policy = self.load_policy(self.baseline_model_path) if self.baseline_model_path else None
+            baseline_policy = self.load_policy(self.baseline_model_path) if "baseline" in suites else None
+
             if learner_mode == "model" and policy is None:
-                return {}
+                raise RuntimeError(f"Nie udało się wczytać ocenianego modelu: {self.model_path}")
+
+            if "baseline" in suites and baseline_policy is None:
+                raise RuntimeError(f"Nie udało się wczytać modelu bazowego: {self.baseline_model_path}")
             results = {
                 suite: self._evaluate_suite(
                     policy,

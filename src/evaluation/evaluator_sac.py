@@ -4,11 +4,13 @@ from models import MaskedActor
 from tianshou.algorithm.modelfree.discrete_sac import DiscreteSACPolicy
 from paths import SAC_CHECKPOINT_DIR
 import config
+from pathlib import Path
+from checkpoints import load_policy_state
 
 class SACEvaluator(BasePokerEvaluator):
     algorithm_name = "sac"
 
-    def load_policy(self, path=None):
+    def load_policy(self, path: Path | None = None):
         if path is None:
             path = self.model_path
 
@@ -22,18 +24,19 @@ class SACEvaluator(BasePokerEvaluator):
         )
         
         try:
-            policy.load_state_dict(torch.load(path, map_location=self.device, weights_only=True))
-            print(f"Załadowano model SAC: {path}")
+            policy_state = load_policy_state(path, self.device)
+            policy.load_state_dict(policy_state, strict=True)
             policy.eval()
+
+            print(f"Załadowano model {self.algorithm_name.upper()}: {path}")
             return policy
+
         except FileNotFoundError:
             print(f"BŁĄD: Nie znaleziono pliku {path}.")
             return None
-        except RuntimeError as error:
-            print(
-                f"BŁĄD: Checkpoint {path} nie pasuje do aktualnej "
-                f"architektury ({config.OBSERVATION_SIZE} obserwacje): {error}"
-            )
+
+        except (RuntimeError, ValueError) as error:
+            print(f"BŁĄD: Nie udało się załadować modelu {self.algorithm_name.upper()} z {path}: {error}")
             return None
 
 if __name__ == "__main__":

@@ -4,32 +4,39 @@ from models import MaskedActor
 from paths import DQN_CHECKPOINT_DIR
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 import config
+from pathlib import Path
+from checkpoints import load_policy_state
 
 class DQNEvaluator(BasePokerEvaluator):
     algorithm_name = "dqn"
 
-    def load_policy(self):
+    def load_policy(self, path: Path | None = None):
+        if path is None:
+            path = self.model_path
+
         net = MaskedActor(state_shape=config.OBSERVATION_SIZE, action_shape=config.ACTION_SPACE).to(self.device)
+
         policy = DiscreteQLearningPolicy(
             model=net,
             action_space=self.env.action_space("player_0"),
             observation_space=self.env.observation_space("player_0"),
-            eps_inference=0.0 
+            eps_inference=0.0,
         )
-        
+
         try:
-            policy.load_state_dict(torch.load(self.model_path, map_location=self.device, weights_only=True))
-            print(f"Załadowano model DQN: {self.model_path}")
+            policy_state = load_policy_state(path, self.device)
+            policy.load_state_dict(policy_state, strict=True)
             policy.eval()
+
+            print(f"Załadowano model {self.algorithm_name.upper()}: {path}")
             return policy
+
         except FileNotFoundError:
-            print(f"BŁĄD: Nie znaleziono pliku {self.model_path}.")
+            print(f"BŁĄD: Nie znaleziono pliku {path}.")
             return None
-        except RuntimeError as error:
-            print(
-                f"BŁĄD: Checkpoint {self.model_path} nie pasuje do aktualnej "
-                f"architektury ({config.OBSERVATION_SIZE} obserwacje): {error}"
-            )
+
+        except (RuntimeError, ValueError) as error:
+            print(f"BŁĄD: Nie udało się załadować modelu {self.algorithm_name.upper()} z {path}: {error}")
             return None
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ from environment import TexasHoldemTournament
 from models import MaskedActor, Critic, PokerFeatureExtractor
 from observation.derived import hand_category
 from rlcard.games.limitholdem import PlayerStatus
+from checkpoints import load_policy_state
 
 ACTION_NAMES = {
     0: "FOLD",
@@ -88,7 +89,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             observation_space=observation_space,
             eps_inference=0.0
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -103,7 +105,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             action_scaling=False,
             deterministic_eval=(config.TRAINING_PHASE == 1)
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -115,7 +118,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             observation_space=observation_space,
             deterministic_eval=(config.TRAINING_PHASE == 1)
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -135,7 +139,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             eps_training=0.0,
             eps_inference=0.0
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
