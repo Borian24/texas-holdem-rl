@@ -95,6 +95,17 @@ EVAL_WORKER_TORCH_THREADS = 1
 EVAL_DEVICE = "cpu"
 EVAL_DETERMINISTIC_ALGORITHMS = True    # Dla pytorcha, TO NIE JEST deterministic_eval
 
+# Tryb wyboru akcji podczas ewaluacji.
+# PPO/SAC: "deterministic" lub "stochastic"
+# DQN/IQN: "greedy"
+
+EVAL_INFERENCE_MODES = {
+    "ppo": "stochastic",
+    "sac": "stochastic",
+    "dqn": "greedy",
+    "iqn": "greedy",
+}
+
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.
 BIG_BLIND = 2

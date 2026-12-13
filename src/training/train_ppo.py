@@ -81,7 +81,7 @@ class PPOPokerTrainer(BasePokerTrainer):
             action_space=self.env.action_space,
             observation_space=self.env.observation_space,
             action_scaling=False,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(config.EVAL_INFERENCE_MODES["ppo"] == "deterministic"),
         )
 
         ppo_learner = PPO(
