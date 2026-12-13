@@ -28,6 +28,7 @@ class PPOEvaluator(BasePokerEvaluator):
             action_space=self.env.action_space("player_0"),
             observation_space=self.env.observation_space("player_0"),
             action_scaling=False,
+            deterministic_eval=(self.inference_mode == "deterministic"),
         )
         
         try:
