@@ -128,6 +128,12 @@ class EvaluationResult:
     seed_base: int
     tournaments: int
     completed_tournaments: int
+    learner_eliminated_stops: int
+    resolved_tournaments: int
+    unresolved_tournaments: int
+    tournament_losses: int
+    tournament_completion_rate: float | None
+    outcome_resolution_rate: float | None
     hand_limited_matches: int
     action_limited_matches: int
     truncated_tournaments: int
@@ -139,8 +145,10 @@ class EvaluationResult:
     mean_chip_delta_per_tournament: float
     mean_chip_delta_per_hand: float
     bb_per_100: float
-    tournament_win_rate: float
-    average_finish: float
+    tournament_win_rate: float | None
+    tournament_win_rate_lower_bound: float | None
+    tournament_win_rate_upper_bound: float | None
+    average_finish: float | None
     hand_win_rate: float
     chip_delta_ci95: float
     vpip: float
@@ -174,6 +182,7 @@ class EvaluationAccumulator:
 
     def __init__(self) -> None:
         self.completed_tournaments = 0
+        self.learner_eliminated_stops = 0
         self.hand_limited_matches = 0
         self.action_limited_matches = 0
         self.truncated_tournaments = 0
@@ -228,6 +237,8 @@ class EvaluationAccumulator:
     ) -> None:
         if stop_reason == "completed":
             self.completed_tournaments += 1
+        elif stop_reason == "learner_eliminated":
+            self.learner_eliminated_stops += 1
         elif stop_reason == "hand_limit":
             self.hand_limited_matches += 1
         elif stop_reason == "action_limit":
@@ -236,7 +247,6 @@ class EvaluationAccumulator:
         else:
             raise ValueError(f"Nieznany powód zakończenia ewaluacji: {stop_reason}")
 
-        completed = stop_reason == "completed"
         player_stats = env.opponent_stats.players[learner]
         # Po odpadnięciu ucznia turniej może trwać dalej. Do bb/100 liczymy
         # wyłącznie rozdania, w których badany gracz faktycznie uczestniczył.
@@ -245,10 +255,18 @@ class EvaluationAccumulator:
 
         chip_delta = float(env.tournament_chips[learner] - env.starting_chips)
         self.chip_deltas.append(chip_delta)
-        if completed and env.tournament_chips[learner] == max(env.tournament_chips.values()):
-            self.tournament_wins += 1
-        if completed:
-            self.finishing_positions.append(env.finishing_positions[learner])
+
+        # Miejsce ucznia może być znane przed zakończeniem całego turnieju.
+        position = env.finishing_positions.get(learner)
+
+        if position is not None:
+            self.finishing_positions.append(position)
+
+            if position == 1.0:
+                self.tournament_wins += 1
+
+        elif stop_reason == "completed":
+            raise RuntimeError(f"Zakończony turniej nie zawiera miejsca ucznia {learner}.")
 
         # Tracker środowiska liczy VPIP poprawnie: blind i darmowy check nie są
         # dobrowolnym wejściem do puli.
@@ -268,6 +286,18 @@ class EvaluationAccumulator:
         seed_base: int,
         tournaments: int,
     ) -> EvaluationResult:
+        resolved_tournaments = len(self.finishing_positions)
+        unresolved_tournaments = tournaments - resolved_tournaments
+        tournament_losses = resolved_tournaments - self.tournament_wins
+
+        tournament_completion_rate = self.completed_tournaments / tournaments if tournaments else None
+        outcome_resolution_rate = resolved_tournaments / tournaments if tournaments else None
+
+        tournament_win_rate = self.tournament_wins / resolved_tournaments if resolved_tournaments else None
+        win_rate_lower_bound = self.tournament_wins / tournaments if tournaments else None
+        win_rate_upper_bound = (self.tournament_wins + unresolved_tournaments) / tournaments if tournaments else None
+        average_finish = float(np.mean(self.finishing_positions)) if resolved_tournaments else None
+        
         total_chip_delta = float(sum(self.chip_deltas))
         chip_std = float(np.std(self.chip_deltas, ddof=1)) if tournaments > 1 else 0.0
         ci95 = 1.96 * chip_std / math.sqrt(tournaments) if tournaments else 0.0
@@ -289,6 +319,12 @@ class EvaluationAccumulator:
             seed_base=seed_base,
             tournaments=tournaments,
             completed_tournaments=self.completed_tournaments,
+            learner_eliminated_stops=self.learner_eliminated_stops,
+            resolved_tournaments=resolved_tournaments,
+            unresolved_tournaments=unresolved_tournaments,
+            tournament_losses=tournament_losses,
+            tournament_completion_rate=tournament_completion_rate,
+            outcome_resolution_rate=outcome_resolution_rate,
             hand_limited_matches=self.hand_limited_matches,
             action_limited_matches=self.action_limited_matches,
             truncated_tournaments=self.truncated_tournaments,
@@ -303,15 +339,10 @@ class EvaluationAccumulator:
                 total_chip_delta,
                 self.hands * config.BIG_BLIND,
             ),
-            tournament_win_rate=_safe_ratio(
-                self.tournament_wins,
-                self.completed_tournaments,
-            ),
-            average_finish=(
-                float(np.mean(self.finishing_positions))
-                if self.finishing_positions
-                else 0.0
-            ),
+            tournament_win_rate=tournament_win_rate,
+            tournament_win_rate_lower_bound=win_rate_lower_bound,
+            tournament_win_rate_upper_bound=win_rate_upper_bound,
+            average_finish=average_finish,
             hand_win_rate=_safe_ratio(self.hand_wins, self.hands),
             chip_delta_ci95=ci95,
             vpip=_safe_ratio(self.vpip_hands, self.observed_hands),
@@ -527,12 +558,18 @@ class BasePokerEvaluator:
                 self.env.step(action)
                 step_count += 1
 
-                # Kończymy planowo po stałej liczbie rozdań. Wynik żetonowy i
-                # wszystkie statystyki z tych rozdań pozostają ważne; jedynie
-                # win-rate całego turnieju nie jest wtedy dostępny.
+                if 1.0 in self.env.finishing_positions.values():
+                    stop_reason = "completed"
+                    break
+
+                if learner in self.env.finishing_positions:
+                    stop_reason = "learner_eliminated"
+                    break
+
                 if self.env.completed_hands >= config.EVAL_MAX_HANDS_PER_MATCH:
                     stop_reason = "hand_limit"
                     break
+
                 if step_count >= config.EVAL_MAX_ACTIONS_PER_MATCH:
                     stop_reason = "action_limit"
                     break
@@ -642,22 +679,19 @@ class BasePokerEvaluator:
     @staticmethod
     def _print_results(results: dict[str, EvaluationResult]) -> None:
         print("\n=== WYNIKI EWALUACJI ===")
+
         for suite, result in results.items():
-            # Win-rate turniejowy nie istnieje, jeśli wszystkie mecze zostały
-            # planowo zakończone po 100 rozdaniach. Pokazanie 0% sugerowałoby
-            # przegraną, dlatego w terminalu wyświetlamy wtedy "n/d".
-            tournament_win_rate = (
-                f"{result.tournament_win_rate:6.1%}"
-                if result.completed_tournaments
-                else "   n/d"
-            )
+            win_rate = f"{result.tournament_win_rate:.1%}" if result.tournament_win_rate is not None else "n/d"
+            average_finish = f"{result.average_finish:.2f}" if result.average_finish is not None else "n/d"
+            resolution_rate = f"{result.outcome_resolution_rate:.1%}" if result.outcome_resolution_rate is not None else "n/d"
+
             print(
                 f"{suite:12s} | {result.bb_per_100:8.2f} bb/100 | "
-                f"turnieje {tournament_win_rate} | "
-                f"ręce {result.hands:5d} | decyzje {result.decisions:6d} | "
-                f"pełne/100-rąk/awarie "
-                f"{result.completed_tournaments}/"
-                f"{result.hand_limited_matches}/"
-                f"{result.action_limited_matches}"
+                f"WR {win_rate} | AVG place {average_finish} | "
+                f"W/L {result.tournament_wins}/{result.tournament_losses} | "
+                f"resolved {result.resolved_tournaments}/{result.tournaments} ({resolution_rate}) | "
+                f"completed {result.completed_tournaments}/{result.tournaments} | "
+                f"hands {result.hands} | decisions {result.decisions}"
             )
+
         print()
