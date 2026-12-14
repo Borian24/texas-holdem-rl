@@ -106,6 +106,16 @@ EVAL_INFERENCE_MODES = {
     "iqn": "greedy",
 }
 
+# Osobna rola: zamrożeni rywale w treningu fazy 2.
+# IQN może również losować akcję według Q i ustawionej temperatury.
+HISTORICAL_INFERENCE_MODES = {
+    "ppo": "stochastic",
+    "sac": "stochastic",
+    "dqn": "greedy",
+    "iqn": "greedy",
+}
+HISTORICAL_SAMPLING_TEMPERATURES = {"ppo": 1.0, "sac": 1.0, "iqn": 0.01}
+
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.
 BIG_BLIND = 2

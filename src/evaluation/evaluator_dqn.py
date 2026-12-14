@@ -19,7 +19,7 @@ class DQNEvaluator(BasePokerEvaluator):
         policy = DiscreteQLearningPolicy(
             model=net,
             action_space=self.env.action_space("player_0"),
-            observation_space=self.env.observation_space("player_0"),
+            observation_space=self.env.observation_space("player_0")["observation"],
             eps_inference=0.0,
         )
 

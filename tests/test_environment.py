@@ -1,8 +1,11 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from rlcard.games.limitholdem import PlayerStatus
 
+import config
+from training.learner_environment import PokerLearnerEnv
 from environment import TexasHoldemTournament
 from observation import schema
 
@@ -117,11 +120,37 @@ class TexasHoldemTournamentTest(unittest.TestCase):
     def test_spaces_match_environment_contract(self) -> None:
         agent = self.env.agent_selection
 
-        self.assertEqual(
-            self.env.observation_space(agent).shape,
-            (schema.OBSERVATION_SIZE,),
-        )
-        self.assertEqual(self.env.action_space(agent).n, 5)
+        space = self.env.observation_space(agent)
+        self.assertEqual(space["observation"].shape, (schema.OBSERVATION_SIZE,))
+        self.assertEqual(space["action_mask"].shape, (config.ACTION_SPACE,))
+        self.assertEqual(self.env.action_space(agent).n, config.ACTION_SPACE)
+        self.assertTrue(space.contains(self.env.observe(agent)))
+
+    def test_space_contains_observation_of_eliminated_player(self) -> None:
+        self.env.reset(seed=10)
+        self.env.step(schema.ACTION_ALL_IN)
+        for _ in range(3):
+            self.env.step(schema.ACTION_CHECK_CALL)
+
+        agent = "player_0"
+        self.assertTrue(self.env.terminations[agent])
+        self.assertEqual(self.env.tournament_chips[agent], 0)
+        obs = self.env.observe(agent)
+        self.assertFalse(obs["action_mask"].any())
+        self.assertTrue(self.env.observation_space(agent).contains(obs))
+
+    def test_learner_space_matches_reset_and_step(self) -> None:
+        with patch.object(config, "TRAINING_PHASE", 1):
+            env = PokerLearnerEnv(
+                opponent_weights={"random": 0.0, "passive": 1.0, "mixed": 0.0}
+            )
+        self.addCleanup(env.close)
+        obs, _ = env.reset(seed=10)
+        self.assertEqual(set(obs), {"obs", "mask"})
+        self.assertTrue(env.observation_space.contains(obs))
+
+        obs, *_ = env.step(schema.ACTION_CHECK_CALL)
+        self.assertTrue(env.observation_space.contains(obs))
 
     def test_observation_cache_is_reused_only_until_the_next_action(self) -> None:
         """Cache nie może ukryć zmiany puli, historii ani aktualnego gracza."""

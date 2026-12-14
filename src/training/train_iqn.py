@@ -25,7 +25,7 @@ from evaluation.evaluator_iqn import IQNEvaluator
 from models import PokerFeatureExtractor
 from paths import iqn_run_dir, tensorboard_run_dir
 from seeding import derive_seed
-from checkpoints import load_policy_state
+from checkpoints import extract_policy_state
 
 def extract_model_weights(policy_state_dict: dict) -> dict:
     """Wyciąga same wagi modelu z polityki IQN i przenosi je na CPU dla workerów."""
@@ -73,6 +73,7 @@ class IQNPokerTrainer(BasePokerTrainer):
         self.base_model_path = base_model_path
 
     def setup_and_train(self):
+        transfer_step = None
         # Konfiguracja sieci
         feature_net = PokerFeatureExtractor(state_shape=self.observation_size).to(self.device)
         net_learner = ImplicitQuantileNetwork(
@@ -111,7 +112,9 @@ class IQNPokerTrainer(BasePokerTrainer):
             
             if self.base_model_path and (resume_payload is None or "algorithm_state" not in resume_payload):
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
-                policy_state = load_policy_state(self.base_model_path, self.device)
+                base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
+                transfer_step = base_state.get("completed_env_steps")
+                policy_state = extract_policy_state(base_state)
 
                 if self.resume_path is None:
                     policy_learner.load_state_dict(policy_state, strict=True)
@@ -169,6 +172,11 @@ class IQNPokerTrainer(BasePokerTrainer):
         if resume_payload is not None and "algorithm_state" in resume_payload:
             self.restore_tournament_seed_states(resume_payload)
 
+        self.prepare_phase2_baseline(policy_learner, resume_payload)
+
+        self.restore_decision_budget(resume_payload)
+        self.record_training_session(resume_payload, transfer_step=transfer_step)
+
         # Kolektory
         buffer = VectorReplayBuffer(config.IQN_BUFFER_SIZE, len(self.train_envs))
         train_collector = Collector[CollectStats](
@@ -187,7 +195,10 @@ class IQNPokerTrainer(BasePokerTrainer):
         print("Zapełnianie bufora pierwszymi legalnymi decyzjami ucznia...")
         algorithm.policy.set_eps_training(1.0)
         with policy_within_training_step(algorithm.policy):
-            train_collector.collect(n_step=config.IQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
+            warmup_stats = train_collector.collect(
+                n_step=config.IQN_BUFFER_WARMUP, random=False, reset_before_collect=True,
+            )
+        self.record_warmup(warmup_stats)
 
         tensorboard_dir = tensorboard_run_dir("iqn", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)
@@ -354,7 +365,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--base-model",
         type=Path,
-        help="Ścieżka do najlepszego modelu z Fazy 1 (wymagane w Fazie 2)."
+        help="Baza fazy 1. Wymagana przy starcie fazy 2 i wznowieniu bez zapisanego SHA-256."
     )
 
     args = parser.parse_args()
@@ -381,11 +392,11 @@ if __name__ == "__main__":
     checkpoint_dir = iqn_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="iqn", worker_index=worker_index)
         for worker_index in range(config.IQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="iqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="iqn", worker_index=worker_index)
         for worker_index in range(config.IQN_NUM_TEST_ENVS)
     ]
     

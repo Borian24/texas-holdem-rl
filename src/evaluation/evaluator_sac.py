@@ -19,7 +19,7 @@ class SACEvaluator(BasePokerEvaluator):
         policy = DiscreteSACPolicy(
             actor=actor,
             action_space=self.env.action_space("player_0"),
-            observation_space=self.env.observation_space("player_0"),
+            observation_space=self.env.observation_space("player_0")["observation"],
             deterministic_eval=(self.inference_mode == "deterministic"),
         )
         
