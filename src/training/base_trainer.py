@@ -11,8 +11,10 @@ import torch
 from tianshou.env import PettingZooEnv, SubprocVectorEnv
 
 import config
+from evaluation.evaluator import summarize_evaluation
 from environment import TexasHoldemTournament
 from paths import DQN_CHECKPOINT_DIR, PPO_CHECKPOINT_DIR, ensure_output_directories
+from seeding import SEED_SCHEME_VERSION
 
 def configure_cpu_runtime() -> None:
     """Zapobiega przeciążeniu procesora przy wielu środowiskach."""
@@ -77,11 +79,21 @@ def save_training_state(
 ) -> None:
     """Zapisz stan algorytmu potrzebny do bezpiecznej kontynuacji treningu."""
     payload = {
-        "format_version": 3,
+        "format_version": 4,
+        "seed_scheme_version": SEED_SCHEME_VERSION,
         "step_unit": "learner_decisions",
         "algorithm_state": algorithm.state_dict(),
         "completed_env_steps": env_step,
         "best_validation_score": best_validation_score,
+        "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+        "validation_suites": list(config.VALIDATION_SUITES),
+        "validation_seed": config.EVAL_VALIDATION_SEED,
+        "validation_tournaments": config.EVAL_TOURNAMENTS_PER_SUITE,
+        "require_complete_validation": config.REQUIRE_COMPLETE_VALIDATION,
+        "eval_max_hands": config.EVAL_MAX_HANDS_PER_MATCH,
+        "eval_max_actions": config.EVAL_MAX_ACTIONS_PER_MATCH,
+        "reward_mode": config.REWARD_MODE,
+        "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
         "observation_size": config.OBSERVATION_SIZE,
         "action_space": config.ACTION_SPACE,
     }
@@ -168,10 +180,124 @@ class BasePokerTrainer:
         self.train_envs = SubprocVectorEnv(train_factories)
         self.test_envs = SubprocVectorEnv(test_factories)
 
+
+    def save_training_checkpoint(self, algorithm, env_step, path, **kwargs):
+        kwargs["tournament_seed_states"] = {
+            "train": self.train_envs.get_env_attr("tournament_seed_state"),
+            "test": self.test_envs.get_env_attr("tournament_seed_state"),
+        }
+
+        kwargs["validation_inference_mode"] = config.EVAL_INFERENCE_MODES[self.algo_name]
+        kwargs["run_seed"] = self.run_seed
+
+        if self.training_phase == 2:
+            kwargs["historical_pools"] = {
+                "train": self.train_envs.get_env_attr("historical_pool_state"),
+                "test": self.test_envs.get_env_attr("historical_pool_state"),
+            }
+
+        save_training_state(algorithm, env_step, path, **kwargs)
+
+    def restore_tournament_seed_states(self, payload):
+        if payload.get("seed_scheme_version") != SEED_SCHEME_VERSION:
+            raise ValueError("Checkpoint używa innego schematu ziaren. Nie można odtworzyć jego sekwencji turniejów.")
+
+        saved = payload.get("tournament_seed_states")
+        if saved is None:
+            raise ValueError("Checkpoint nie zawiera liczników turniejów workerów. Nie można odtworzyć kolejnych ziaren.")
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            current = envs.get_env_attr("tournament_seed_state")
+            if name not in saved or len(saved[name]) != len(current):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+            for worker_id, (old, new) in enumerate(zip(saved[name], current)):
+                if old["initial_seed"] != new["initial_seed"]:
+                    raise ValueError(f"Inne ziarno początkowe dla {name}[{worker_id}]. Sprawdź --seed i kolejność workerów.")
+                number = old["next_episode_number"]
+                if type(number) is not int or number < 0:
+                    raise ValueError(f"Niepoprawny licznik turniejów dla {name}[{worker_id}]: {number!r}.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(saved[name]):
+                envs.set_env_attr("next_episode_number", state["next_episode_number"], id=worker_id)
+
+    def restore_historical_pools(self, payload):
+        pools = payload.get("historical_pools")
+        if pools is None:
+            raise ValueError(
+                "Ten checkpoint nie zawiera historycznej puli przeciwników. "
+                "Nie można odtworzyć fazy 2 przez --resume. "
+                "Aby rozpocząć nowy przebieg z tymi wagami, użyj --base-model."
+            )
+
+        groups = (("train", self.train_envs), ("test", self.test_envs))
+        for name, envs in groups:
+            if name not in pools or len(pools[name]) != len(envs):
+                raise ValueError(f"Liczba workerów w grupie '{name}' różni się od zapisanej w checkpoincie.")
+
+        for name, envs in groups:
+            for worker_id, state in enumerate(pools[name]):
+                envs.set_env_attr("historical_pool_state", state, id=worker_id)
+
+
     @property
     def phase_name(self) -> str:
         """Jednolita nazwa działa zarówno dla fazy `1`, jak i późniejszych nazw."""
         return str(self.training_phase).lower()
+
+    def _validate_experiment_config(self, payload: dict) -> None:
+        """Sprawdza zgodność konfiguracji przy pełnym wznowieniu treningu."""
+
+        expected = {
+            "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+            "validation_suites": list(config.VALIDATION_SUITES),
+            "validation_seed": config.EVAL_VALIDATION_SEED,
+            "validation_tournaments": config.EVAL_TOURNAMENTS_PER_SUITE,
+            "validation_inference_mode": config.EVAL_INFERENCE_MODES[self.algo_name],
+            "require_complete_validation": config.REQUIRE_COMPLETE_VALIDATION,
+            "eval_max_hands": config.EVAL_MAX_HANDS_PER_MATCH,
+            "eval_max_actions": config.EVAL_MAX_ACTIONS_PER_MATCH,
+            "reward_mode": config.REWARD_MODE,
+            "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
+        }
+
+        for key, value in expected.items():
+            if key not in payload or payload[key] != value:
+                raise ValueError(
+                    f"Niezgodna konfiguracja eksperymentu: {key}. "
+                    f"Checkpoint: {payload.get(key)!r}, aktualna: {value!r}."
+                )
+
+    def _update_best_checkpoint(self, results, checkpoint_path: Path) -> None:
+        """Wybiera najlepszy checkpoint według walidacyjnego Macro-NPS."""
+
+        if not results:
+            print("[UWAGA] Brak wyników walidacji. Pomijam wybór checkpointu.")
+            return
+
+        summary = summarize_evaluation(results, config.VALIDATION_SUITES)
+
+        if summary.macro_nps is None:
+            print("[UWAGA] Nie można obliczyć Macro-NPS.")
+            return
+
+        if config.REQUIRE_COMPLETE_VALIDATION and not summary.complete:
+            print("[UWAGA] Niekompletna walidacja. Checkpoint nie uczestniczy w rankingu.")
+            return
+
+        score = summary.macro_nps
+
+        if score > self.best_validation_score:
+            best_path = self.checkpoint_dir / "best.pth"
+            temporary_path = self.checkpoint_dir / "best.pth.tmp"
+
+            shutil.copy2(checkpoint_path, temporary_path)
+            temporary_path.replace(best_path)
+
+            self.best_validation_score = score
+            print(f"[ZAPIS] Nowy najlepszy model. Macro-NPS = {score:.6f}")
 
     def run_periodic_evaluation(
         self,
@@ -195,24 +321,15 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
         )
+
         results = evaluator.evaluate(
-            suites=config.EVAL_SUITES,
+            suites=config.VALIDATION_SUITES,
             stage="validation",
             step=env_step,
             seed_base=config.EVAL_VALIDATION_SEED,
         )
-        # Mieszanka fazy 1 jest głównym środowiskiem walidacyjnym. bb/100
-        # wykorzystuje wszystkie rozdania, więc jest stabilniejsze od samego
-        # procentu wygranych turniejów.
-        phase_result = results.get("phase1_mix")
-        if phase_result and phase_result.bb_per_100 > self.best_validation_score:
-            self.best_validation_score = phase_result.bb_per_100
-            shutil.copy2(checkpoint_path, self.checkpoint_dir / "best.pth")
-            print(
-                f"[ZAPIS] Nowy najlepszy model: "
-                f"{phase_result.bb_per_100:.2f} bb/100."
-            )
 
+        self._update_best_checkpoint(results, checkpoint_path)
         self._log_evaluation_to_tensorboard(results, "validation", env_step)
 
         # Mechanizm jest gotowy na późniejsze fazy self-play. Faza liczbowa nie
@@ -234,6 +351,8 @@ class BasePokerTrainer:
     def run_initial_evaluation(self, *, learner_policy) -> None:
         """Zapisz punkt odniesienia przed wykonaniem pierwszej aktualizacji sieci."""
         self._preserve_existing_checkpoints()
+        (self.checkpoint_dir / "best.pth").unlink(missing_ok=True)
+        self.best_validation_score = float("-inf")
         checkpoint_path = self.checkpoint_dir / "step_000000000.pth"
         torch.save(learner_policy.state_dict(), checkpoint_path)
         evaluator = self.evaluator_class(
@@ -244,7 +363,7 @@ class BasePokerTrainer:
             report_dir=self.evaluation_report_dir,
         )
         results = evaluator.evaluate(
-            suites=config.EVAL_SUITES,
+            suites=config.VALIDATION_SUITES,
             stage="baseline_untrained",
             step=0,
             seed_base=config.EVAL_VALIDATION_SEED,
@@ -252,18 +371,16 @@ class BasePokerTrainer:
         # Losowy uczeń jest stałym punktem odniesienia niezależnym od
         # inicjalizacji sieci. Liczymy go raz, na identycznych rozdaniach.
         evaluator.evaluate(
-            suites=config.EVAL_SUITES,
+            suites=config.VALIDATION_SUITES,
             stage="baseline_random",
             step=0,
             seed_base=config.EVAL_VALIDATION_SEED,
             learner_mode="random",
         )
         self._log_evaluation_to_tensorboard(results, "baseline_untrained", 0)
-        phase_result = results.get("phase1_mix")
-        if phase_result:
-            self.best_validation_score = phase_result.bb_per_100
-            shutil.copy2(checkpoint_path, self.checkpoint_dir / "best.pth")
-            shutil.copy2(checkpoint_path, self.checkpoint_dir / "latest.pth")
+        self._update_best_checkpoint(results, checkpoint_path)
+        shutil.copy2(checkpoint_path, self.checkpoint_dir / "latest.pth")
+        
 
     def _preserve_existing_checkpoints(self) -> None:
         """Skopiuj modele z wcześniejszego treningu przed użyciem stałych nazw.
@@ -301,8 +418,14 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
         )
+
+        final_suites = config.FINAL_EVAL_SUITES
+
+        if self.training_phase == 2 and self.baseline_model_path is not None and "baseline" not in final_suites:
+            final_suites = (*final_suites, "baseline")
+
         final_results = evaluator.evaluate(
-            suites=config.EVAL_SUITES,
+            suites=final_suites,
             stage="final_last",
             step=env_step,
             seed_base=config.EVAL_FINAL_SEED,
@@ -322,7 +445,7 @@ class BasePokerTrainer:
                 report_dir=self.evaluation_report_dir,
             )
             best_results = best_evaluator.evaluate(
-                suites=config.EVAL_SUITES,
+                suites=final_suites,
                 stage="final_best",
                 step=env_step,
                 seed_base=config.EVAL_FINAL_SEED,
@@ -330,25 +453,45 @@ class BasePokerTrainer:
             self._log_evaluation_to_tensorboard(best_results, "final_best", env_step)
 
     def _log_evaluation_to_tensorboard(self, results, stage: str, step: int) -> None:
-        """Zapisz najważniejsze metryki pokera obok lossu trenera."""
+        """Zapisuje wyłącznie metryki posiadające wartość liczbową."""
         if self.tensorboard_writer is None:
             return
+
         for suite, result in results.items():
             prefix = f"evaluation/{stage}/{suite}"
-            self.tensorboard_writer.add_scalar(
-                f"{prefix}/bb_per_100", result.bb_per_100, step
-            )
-            self.tensorboard_writer.add_scalar(
-                f"{prefix}/mean_chip_delta_per_hand",
-                result.mean_chip_delta_per_hand,
-                step,
-            )
-            self.tensorboard_writer.add_scalar(
-                f"{prefix}/vpip", result.vpip, step
-            )
-            self.tensorboard_writer.add_scalar(
-                f"{prefix}/pfr", result.pfr, step
-            )
+
+            metrics = {
+                "normalized_placement_score": result.normalized_placement_score,
+                "bb_per_100": result.bb_per_100,
+                "mean_chip_delta_per_hand": result.mean_chip_delta_per_hand,
+                "vpip": result.vpip,
+                "pfr": result.pfr,
+                "tournament_win_rate": result.tournament_win_rate,
+                "average_finish": result.average_finish,
+                "outcome_resolution_rate": result.outcome_resolution_rate,
+                "showdown_rate": result.showdown_rate,
+                "showdown_win_rate": result.showdown_win_rate,
+            }
+
+            for name, value in metrics.items():
+                if value is not None:
+                    self.tensorboard_writer.add_scalar(f"{prefix}/{name}", value, step)
+
+        if results:
+            summary = summarize_evaluation(results, tuple(results))
+            prefix = f"evaluation/{stage}/summary"
+
+            summary_metrics = {
+                "macro_nps": summary.macro_nps,
+                "worst_case_nps": summary.worst_case_nps,
+                "nps_std": summary.nps_std,
+                "complete": int(summary.complete),
+            }
+
+            for name, value in summary_metrics.items():
+                if value is not None:
+                    self.tensorboard_writer.add_scalar(f"{prefix}/{name}", value, step)
+
         self.tensorboard_writer.flush()
 
     def setup_and_train(self):

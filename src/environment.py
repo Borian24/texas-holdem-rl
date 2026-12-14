@@ -9,6 +9,7 @@ from rlcard.games.limitholdem import PlayerStatus
 from rlcard.games.limitholdem.utils import compare_hands
 
 import config
+from placement import placement_reward
 from observation.actions import ActionHistory
 from observation.opponent_stats import OpponentStatsTracker
 from observation.state import (
@@ -16,6 +17,7 @@ from observation.state import (
     calculate_to_call,
     encode_base_observation,
 )
+from seeding import derive_seed
 
 action_mapping = {
     0: "fold",
@@ -175,26 +177,18 @@ class TexasHoldemTournament(AECEnv):
             "dealer_id": self.dealer_idx,
         }
 
+        hand_seed = None
+        if self._tournament_seed is not None:
+            hand_seed = derive_seed("hand", self._tournament_seed, self._hand_number)
+
         if needs_new_environment:
-            seed = (
-                self._tournament_seed + self._hand_number
-                if self._tournament_seed is not None
-                else None
-            )
-            self.rlcard_env = rlcard.make(
-                "no-limit-holdem",
-                config={**game_config, "seed": seed},
-            )
+            self.rlcard_env = rlcard.make("no-limit-holdem", config={**game_config, "seed": hand_seed})
             self._rlcard_player_count = num_active
             return
 
         self.rlcard_env.game.configure(game_config)
-        if self._tournament_seed is not None:
-            # Ewaluacja historycznie używała `seed + numer ręki`. Zachowujemy
-            # dokładnie tę sekwencję, aby stare i nowe checkpointy dostawały
-            # te same rozdania. Trening bez jawnego seedu pomija ten koszt i
-            # korzysta z ciągłego generatora istniejącej instancji.
-            self.rlcard_env.seed(self._tournament_seed + self._hand_number)
+        if hand_seed is not None:
+            self.rlcard_env.seed(hand_seed)
 
     def _street_contributions(self):
         """Zwróć faktyczne, a nie żądane przez RLCard, wpłaty na ulicy."""
@@ -322,6 +316,16 @@ class TexasHoldemTournament(AECEnv):
         )
         return showdown_players, winners
 
+    def _assign_finishing_position(self, agent: str, position: float) -> None:
+        """Zapisuje ostateczne miejsce gracza i przyznaje opcjonalną nagrodę."""
+        if agent in self.finishing_positions:
+            raise RuntimeError(f"Gracz {agent} ma już przypisane miejsce końcowe.")
+
+        self.finishing_positions[agent] = position
+
+        if config.REWARD_MODE == "chip_placement":
+            self.rewards[agent] += placement_reward(position, self.num_players, config.PLACEMENT_REWARD_WEIGHT)
+
     def step(self, action):
         if self.terminations.get(self.agent_selection, False) or self.truncations.get(self.agent_selection, False):
             if self.debug:
@@ -427,33 +431,19 @@ class TexasHoldemTournament(AECEnv):
                     active_count += 1
 
             if newly_eliminated:
-                # Gracze odpadający w tym samym rozdaniu zajmują ex aequo
-                # średnią z przypadających im miejsc (np. jeśli odpada 3. i 4. gracz naraz,
-                # obaj zajmują miejsce 3.5).
+                # Gracze wyeliminowani jednocześnie otrzymują średnią zajmowanych miejsc.
                 tied_position = (active_count + 1 + active_before) / 2
+
                 for agent in newly_eliminated:
-                    self.finishing_positions[agent] = tied_position
-                    # Kara/Nagroda za zajęte miejsce
-                    # Wzór (2.5 - pozycja) * 2.0 daje nam:
-                    # 4. miejsce -> -3.0
-                    # 3. miejsce -> -1.0
-                    # 2. miejsce -> +1.0
-                    placement_reward = (2.5 - tied_position) * 2.0
-                    self.rewards[agent] += placement_reward
+                    self._assign_finishing_position(agent, tied_position)
                     
             if active_count <= 1:
-                # Ostatni na polu bitwy, turniej zakończony
                 winner = max(self.tournament_chips, key=self.tournament_chips.get)
-                self.finishing_positions[winner] = 1.0
-
-                # DODANE: Główna nagroda za wygranie turnieju
-                # 1. miejsce -> +3.0
-                placement_reward = (2.5 - 1.0) * 2.0
-                self.rewards[winner] += placement_reward
+                self._assign_finishing_position(winner, 1.0)
 
                 for agent in self.agents:
                     self.terminations[agent] = True
-                # Ustawiamy usuwanie ostatniego agenta
+                
                 self.agent_selection = self._deads_step_first()
             else:
                 self.dealer_idx += 1

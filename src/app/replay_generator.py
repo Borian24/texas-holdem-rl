@@ -3,7 +3,7 @@
 import json
 import torch
 import numpy as np
-from tianshou.data import Batch
+from evaluation.policy_action import resolve_inference_mode, select_policy_action
 
 # Algorytmy Tianshou
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
@@ -19,6 +19,7 @@ from environment import TexasHoldemTournament
 from models import MaskedActor, Critic, PokerFeatureExtractor
 from observation.derived import hand_category
 from rlcard.games.limitholdem import PlayerStatus
+from checkpoints import load_policy_state
 
 ACTION_NAMES = {
     0: "FOLD",
@@ -79,6 +80,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
     if agent_type in ["passive", "aggressive", "mixed", "random"]:
         return RuleBasedAgent(agent_type, seed)
 
+    inference_mode = resolve_inference_mode(agent_type, agent_cfg.get("inference_mode"))
+
     # 2. Agenci RL (wymagają wczytania wag modelu)
     if agent_type == "dqn":
         net = MaskedActor(state_shape=config.OBSERVATION_SIZE, action_shape=config.ACTION_SPACE).to(device)
@@ -88,7 +91,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             observation_space=observation_space,
             eps_inference=0.0
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -101,9 +105,10 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             action_space=action_space,
             observation_space=observation_space, 
             action_scaling=False,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(inference_mode == "deterministic")
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -113,9 +118,10 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             actor=actor,
             action_space=action_space,
             observation_space=observation_space,
-            deterministic_eval=(config.TRAINING_PHASE == 1)
+            deterministic_eval=(inference_mode == "deterministic")
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -135,7 +141,8 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
             eps_training=0.0,
             eps_inference=0.0
         )
-        policy.load_state_dict(torch.load(path, map_location=device, weights_only=True))
+        policy_state = load_policy_state(path, device)
+        policy.load_state_dict(policy_state, strict=True)
         policy.eval()
         return policy
         
@@ -303,24 +310,8 @@ def record_tournament(seats_config, output_file="tournament_history.json"):
         if isinstance(agent, RuleBasedAgent):
             action = agent.get_action(action_mask, legal_actions)
         else:
-            # Agent RL (DQN, PPO, SAC, IQN)
-            obs_vec = observation['observation']
-            batch = Batch(
-                obs=Batch(
-                    observation=np.expand_dims(obs_vec, axis=0),
-                    action_mask=np.expand_dims(action_mask, axis=0)
-                ),
-                info={}
-            )
-            with torch.inference_mode():
-                result = agent(batch)
+            action = select_policy_action(agent, observation["observation"], action_mask)
             
-            action = int(result.act[0])
-            
-            # Weryfikacja bezpieczeństwa (awaryjny FOLD lub random)
-            if action_mask[action] == 0:
-                action = 0 if action_mask[0] == 1 else int(np.random.choice(legal_actions))
-
         board = [get_card_str(c) for c in env.rlcard_env.game.public_cards]
         pot = float(sum(p.in_chips for p in env.rlcard_env.game.players))
 

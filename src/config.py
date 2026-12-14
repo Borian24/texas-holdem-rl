@@ -1,15 +1,50 @@
 from observation.schema import OBSERVATION_SIZE
+import math
 
-
-# ZMIENNE ŚRODOWISKOWE
-# póki co jedyna dostępna faza to 1
 TRAINING_PHASE = 2
-ACTION_SPACE = 5    # nie zmieniać
-STARTING_CHIPS = 200
-NUM_PLAYERS = 4     # nie zmieniać
+TRAINING_DECISIONS_BY_PHASE = {
+    1: 10_000_000,
+    2: 20_000_000,
+}
+TRAINING_DECISIONS = TRAINING_DECISIONS_BY_PHASE[TRAINING_PHASE]
 
-TORCH_NUM_THREADS = 1
-TORCH_NUM_INTEROP_THREADS = 1
+
+ACTION_SPACE = 5                    # nie zmieniać
+STARTING_CHIPS = 200                # nie zmieniać
+NUM_PLAYERS = 4                     # nie zmieniać
+
+# FUNKCJA NAGRODY
+
+# Dostępne warianty:
+# "chip_only"       - nagroda wyłącznie za zmianę liczby żetonów
+# "chip_placement"  - zmiana liczby żetonów oraz nagroda za końcowe miejsce
+
+REWARD_MODE = "chip_placement"
+
+# Maksymalna bezwzględna wartość nagrody za miejsce.
+PLACEMENT_REWARD_WEIGHT = 3.0
+
+if REWARD_MODE not in {"chip_only", "chip_placement"}:
+    raise ValueError(f"Nieobsługiwany wariant nagrody: {REWARD_MODE}")
+
+if not math.isfinite(PLACEMENT_REWARD_WEIGHT) or PLACEMENT_REWARD_WEIGHT < 0:
+    raise ValueError("PLACEMENT_REWARD_WEIGHT musi być nieujemną, skończoną liczbą.")
+
+
+
+TORCH_NUM_THREADS = 1               # nie zmieniać
+TORCH_NUM_INTEROP_THREADS = 1       # nie zmieniać
+
+
+PPO_STEPS_PER_EPOCH = 12_500
+DQN_STEPS_PER_EPOCH = 10_000
+IQN_STEPS_PER_EPOCH = 10_000
+SAC_STEPS_PER_EPOCH = 10_000
+
+PPO_MAX_EPOCHS = TRAINING_DECISIONS // PPO_STEPS_PER_EPOCH
+DQN_MAX_EPOCHS = TRAINING_DECISIONS // DQN_STEPS_PER_EPOCH
+IQN_MAX_EPOCHS = TRAINING_DECISIONS // IQN_STEPS_PER_EPOCH
+SAC_MAX_EPOCHS = TRAINING_DECISIONS // SAC_STEPS_PER_EPOCH
 
 # Faza 1 losuje osobowość każdego z trzech przeciwników niezależnie na
 # początku turnieju. Brak wpisu "aggressive" jest celowy: na rozgrzewce model
@@ -21,10 +56,7 @@ PHASE1_OPPONENT_WEIGHTS = {
 }
 
 PHASE2_OPPONENT_WEIGHTS = {
-    "historical_self": 0.40,
-    "latest_self": 0.30,
-    "mixed": 0.20,
-    "passive": 0.10,
+    "historical_self": 1
 }
 PHASE2_MAX_HISTORICAL_MODELS = 100
 
@@ -60,6 +92,20 @@ EVAL_FINAL_SEED = 90_260
 EVAL_NUM_WORKERS = 4
 EVAL_WORKER_TORCH_THREADS = 1
 
+EVAL_DEVICE = "cpu"
+EVAL_DETERMINISTIC_ALGORITHMS = True    # Dla pytorcha, TO NIE JEST deterministic_eval
+
+# Tryb wyboru akcji podczas ewaluacji.
+# PPO/SAC: "deterministic" lub "stochastic"
+# DQN/IQN: "greedy"
+
+EVAL_INFERENCE_MODES = {
+    "ppo": "stochastic",
+    "sac": "stochastic",
+    "dqn": "greedy",
+    "iqn": "greedy",
+}
+
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.
 BIG_BLIND = 2
@@ -83,8 +129,6 @@ DQN_UPDATE_RATIO = 0.5
 DQN_NUM_TRAIN_ENVS = 4
 DQN_NUM_TEST_ENVS = 1
 
-DQN_MAX_EPOCHS = 25
-DQN_STEPS_PER_EPOCH = 10_000
 DQN_COLLECTION_STEPS = 1_000
 
 DQN_EVAL_INTERVAL_DECISIONS = 50_000
@@ -116,14 +160,7 @@ PPO_BATCH_SIZE = 2048
 PPO_NUM_TRAIN_ENVS = 4
 PPO_NUM_TEST_ENVS = 1
 
-# 61 epok po 4096 kroków daje ~250 000 decyzji ucznia (podobnie jak w DQN)
 
-if TRAINING_PHASE == 1:
-    PPO_MAX_EPOCHS = 611
-else:
-    PPO_MAX_EPOCHS = 1221
-
-PPO_STEPS_PER_EPOCH = 16384
 PPO_REPEAT_PER_COLLECT = 4
 
 PPO_EVAL_INTERVAL_DECISIONS = 25_000
@@ -141,8 +178,6 @@ SAC_BATCH_SIZE = 512
 SAC_NUM_TRAIN_ENVS = 4
 SAC_NUM_TEST_ENVS = 1
 
-SAC_MAX_EPOCHS = 50
-SAC_STEPS_PER_EPOCH = 10_000
 SAC_COLLECTION_STEPS = 1_000
 
 SAC_EVAL_INTERVAL_DECISIONS = 50_000
@@ -175,8 +210,6 @@ IQN_N_STEP = 3
 IQN_BATCH_SIZE = 256
 IQN_NUM_TRAIN_ENVS = 4
 IQN_NUM_TEST_ENVS = 1
-IQN_MAX_EPOCHS = 25
-IQN_STEPS_PER_EPOCH = 10_000
 IQN_COLLECTION_STEPS = 1_000
 IQN_EVAL_INTERVAL_DECISIONS = 50_000
 IQN_FULL_STATE_INTERVAL_DECISIONS = 100_000
@@ -210,6 +243,25 @@ if TRAINING_PHASE == 1:
 else:
     EVAL_SUITES = ("phase1_mix", "baseline")
 
-EVAL_MAX_HANDS_PER_MATCH = 100
+
+# KRYTERIUM WYBORU CHECKPOINTÓW
+CHECKPOINT_SELECTION_METRIC = "macro_nps"
+
+# Walidacja wykorzystywana do wyboru best.pth i rankingu Top-N.
+VALIDATION_SUITES = ("random", "passive", "mixed")      #TODO: będziemy mieć inne boty
+
+# Ewaluacja końcowa na osobnym panelu seedów.
+FINAL_EVAL_SUITES = ("random", "passive", "mixed", "phase1_mix")    #TODO: będziemy mieć inne boty
+
+if not VALIDATION_SUITES:
+    raise ValueError("Panel walidacyjny nie może być pusty.")
+
+if len(set(VALIDATION_SUITES)) != len(VALIDATION_SUITES):
+    raise ValueError("Panel walidacyjny zawiera powtarzające się zestawy przeciwników.")
+
+# Do rankingu dopuszczamy kompletne wyniki turniejowe.
+REQUIRE_COMPLETE_VALIDATION = True
+
+EVAL_MAX_HANDS_PER_MATCH = None
 EVAL_MAX_ACTIONS_PER_MATCH = 5_000
 
