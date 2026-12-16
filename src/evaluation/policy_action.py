@@ -2,6 +2,7 @@ import numpy as np
 import torch
 from tianshou.data import Batch
 import config
+from environment import validate_action
 
 SUPPORTED_INFERENCE_MODES = {
     "ppo": {"deterministic", "stochastic"},
@@ -32,9 +33,6 @@ def select_policy_action(policy, observation: np.ndarray, mask: np.ndarray) -> i
     batch = Batch(obs=Batch(obs=observation[None, :], mask=mask[None, :]), info={})
 
     with torch.inference_mode():
-        action = int(policy(batch).act[0].item())
+        action = policy(batch).act[0].item()
 
-    if not 0 <= action < len(mask) or not mask[action]:
-        raise RuntimeError(f"{type(policy).__name__} wybrała akcję {action} przy masce {mask.tolist()}.")
-
-    return action
+    return validate_action(action, mask, type(policy).__name__)

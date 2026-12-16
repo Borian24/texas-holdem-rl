@@ -26,7 +26,7 @@ class PPOEvaluator(BasePokerEvaluator):
             actor=actor,
             dist_fn=dist_fn,
             action_space=self.env.action_space("player_0"),
-            observation_space=self.env.observation_space("player_0"),
+            observation_space=self.env.observation_space("player_0")["observation"],
             action_scaling=False,
             deterministic_eval=(self.inference_mode == "deterministic"),
         )

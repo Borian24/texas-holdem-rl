@@ -72,6 +72,7 @@ AGGRESSIVE_ACTION_WEIGHTS = (0.05, 0.15, 0.30, 0.40, 0.10)
 # turniej wystarcza do wykrycia awarii połączenia model–środowisko. Wynik tego
 # testu nie służy do oceny jakości; rzetelna ewaluacja używa osobnego interwału.
 EVAL_SMOKE_TOURNAMENTS = 1
+EVAL_SMOKE_MAX_LEARNER_DECISIONS = 5_000
 
 # Domyślny interwał zachowujemy dla wieloagentowego PPO. DQN nadpisuje go
 # interwałem liczonym w swoich decyzjach, zdefiniowanym niżej.
@@ -105,6 +106,16 @@ EVAL_INFERENCE_MODES = {
     "dqn": "greedy",
     "iqn": "greedy",
 }
+
+# Osobna rola: zamrożeni rywale w treningu fazy 2.
+# IQN może również losować akcję według Q i ustawionej temperatury.
+HISTORICAL_INFERENCE_MODES = {
+    "ppo": "stochastic",
+    "sac": "stochastic",
+    "dqn": "greedy",
+    "iqn": "greedy",
+}
+HISTORICAL_SAMPLING_TEMPERATURES = {"ppo": 1.0, "sac": 1.0, "iqn": 0.01}
 
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.

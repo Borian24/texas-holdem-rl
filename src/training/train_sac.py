@@ -62,6 +62,7 @@ class SACPokerTrainer(BasePokerTrainer):
         self.base_model_path = base_model_path
 
     def setup_and_train(self):
+        transfer_step = None
         # Konfiguracja sieci
         actor = MaskedActor(state_shape=self.observation_size, action_shape=config.ACTION_SPACE).to(self.device)
         actor_optim = AdamOptimizerFactory(lr=config.SAC_ACTOR_LR)
@@ -121,6 +122,7 @@ class SACPokerTrainer(BasePokerTrainer):
             if self.base_model_path and not self.resume_path:
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
+                transfer_step = base_state.get("completed_env_steps")
                 
                 if "algorithm_state" in base_state:
                     algo_state = base_state["algorithm_state"].copy()
@@ -142,7 +144,6 @@ class SACPokerTrainer(BasePokerTrainer):
                     raise ValueError("Ten stan treningu pochodzi ze starego kolektora wieloagentowego.")
                 sac_learner.load_state_dict(resume_payload["algorithm_state"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
-                self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
             else:
                 self.starting_step = int(self.requested_start_step)
 
@@ -161,6 +162,12 @@ class SACPokerTrainer(BasePokerTrainer):
 
         if resume_payload is not None and "algorithm_state" in resume_payload:
             self.restore_tournament_seed_states(resume_payload)
+            self.restore_best_checkpoint(resume_payload)
+
+        self.prepare_phase2_baseline(policy_learner, resume_payload)
+
+        self.restore_decision_budget(resume_payload)
+        self.record_training_session(resume_payload, transfer_step=transfer_step)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.SAC_BUFFER_SIZE, len(self.train_envs))
@@ -179,7 +186,10 @@ class SACPokerTrainer(BasePokerTrainer):
 
         print("Zapełnianie bufora decyzjami próbkowanymi z polityki SAC...")
         with policy_within_training_step(sac_learner.policy):
-            train_collector.collect(n_step=config.SAC_BUFFER_WARMUP, random=False, reset_before_collect=True)
+            warmup_stats = train_collector.collect(
+                n_step=config.SAC_BUFFER_WARMUP, random=False, reset_before_collect=True,
+            )
+        self.record_warmup(warmup_stats)
 
         tensorboard_dir = tensorboard_run_dir("sac", self.run_name)
         writer = SummaryWriter(log_dir=tensorboard_dir)
@@ -261,7 +271,7 @@ class SACPokerTrainer(BasePokerTrainer):
             show_progress=False,
         )
 
-        if self.starting_step == 0:
+        if self.starting_step == 0 and not (resume_payload and "algorithm_state" in resume_payload):
             self.run_initial_evaluation(learner_policy=sac_learner.policy)
         else:
             self._preserve_existing_checkpoints()
@@ -324,7 +334,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--base-model",
         type=Path,
-        help="Ścieżka do najlepszego modelu z Fazy 1 (wymagane w Fazie 2)."
+        help="Baza fazy 1. Wymagana przy starcie fazy 2 i wznowieniu bez zapisanego SHA-256."
     )
 
     args = parser.parse_args()
@@ -350,11 +360,17 @@ if __name__ == "__main__":
     checkpoint_dir = sac_run_dir(args.run_name)
     
     train_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="sac")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="sac", worker_index=worker_index)
         for worker_index in range(config.SAC_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="sac")
+        partial(
+            make_learner_env,
+            derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index),
+            algo_name="sac",
+            worker_index=worker_index,
+            max_learner_decisions=config.EVAL_SMOKE_MAX_LEARNER_DECISIONS,
+        )
         for worker_index in range(config.SAC_NUM_TEST_ENVS)
     ]
     

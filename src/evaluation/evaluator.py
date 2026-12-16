@@ -6,15 +6,16 @@ kontroluje przeciwników, seedy, pozycję ucznia oraz sposób liczenia statystyk
 
 from __future__ import annotations
 
-import csv
-import json
 import math
 import multiprocessing
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID, uuid4
 from typing import Any
 
 import numpy as np
@@ -23,11 +24,16 @@ from tianshou.data import Batch
 
 import config
 from placement import normalized_placement_score
-from environment import TexasHoldemTournament
+from environment import IllegalActionError, TexasHoldemTournament
 from observation import schema
 from paths import evaluation_dir
+from evaluation.report_store import CSV_NAME, save_reports
+from evaluation.report_schema import evaluation_row
 from evaluation.policy_action import resolve_inference_mode, select_policy_action
 from seeding import SEED_SCHEME_VERSION, derive_seed
+from experiment_provenance import (
+    apply_evaluation_settings, evaluation_settings, publish_weights, runtime_provenance, stage_weights,
+)
 
 
 ACTION_NAMES = ("fold", "check_call", "raise_half", "raise_pot", "all_in")
@@ -47,10 +53,9 @@ HAND_CATEGORY_NAMES = (
 # Każdy zestaw odpowiada na inne pytanie. Osobne wyniki pokazują, czy model
 # naprawdę się rozwija, czy nauczył się wykorzystywać tylko jeden typ bota.
 EVALUATION_SUITES = ("random", "passive", "mixed", "phase1_mix", "baseline")
+GROUPED_ROTATIONS = "shared_seed"
+INDEPENDENT_ROTATIONS = "independent"
 
-MIXED_ACTION_WEIGHTS = np.asarray(config.MIXED_ACTION_WEIGHTS)
-PHASE1_OPPONENTS = tuple(config.PHASE1_OPPONENT_WEIGHTS)
-PHASE1_WEIGHTS = np.array(tuple(config.PHASE1_OPPONENT_WEIGHTS.values()))
 
 @contextmanager
 def evaluation_torch_context():
@@ -83,6 +88,9 @@ def _evaluate_suite_in_worker(
     seed_base: int,
     learner_mode: str,
     inference_mode: str,
+    model_snapshot: Path | None,
+    baseline_snapshot: Path | None,
+    rotation_scheme: str,
 ) -> tuple[str, "EvaluationResult"]:
     """Policz jeden niezależny zestaw w osobnym procesie CPU.
 
@@ -97,15 +105,13 @@ def _evaluate_suite_in_worker(
         training_phase=training_phase,
         report_dir=report_dir,
         inference_mode=inference_mode,
+        rotation_scheme=rotation_scheme,
     )
-    policy = evaluator.load_policy() if learner_mode == "model" else None
-    baseline_policy = evaluator.load_policy(baseline_model_path) if suite == "baseline" else None
-
-    if learner_mode == "model" and policy is None:
-        raise RuntimeError(f"Nie udało się wczytać ocenianego modelu: {model_path}")
-
-    if suite == "baseline" and baseline_policy is None:
-        raise RuntimeError(f"Nie udało się wczytać modelu bazowego: {baseline_model_path}")
+    policy = evaluator._load_required_policy(snapshot=model_snapshot) if learner_mode == "model" else None
+    baseline_policy = (
+        evaluator._load_required_policy(baseline=True, snapshot=baseline_snapshot)
+        if suite == "baseline" else None
+    )
     result = evaluator._evaluate_suite(
         policy,
         baseline_policy=baseline_policy,
@@ -120,7 +126,9 @@ def _evaluate_suite_in_worker(
 
 def _evaluate_suite_worker_unpack(arguments) -> tuple[str, "EvaluationResult"]:
     """Adapter wymagany przez `ProcessPoolExecutor.map` dla wielu argumentów."""
-    return _evaluate_suite_in_worker(*arguments)
+    *args, settings = arguments
+    with apply_evaluation_settings(settings):
+        return _evaluate_suite_in_worker(*args)
 
 
 @dataclass
@@ -184,16 +192,18 @@ class EvaluationResult:
     actions_by_street: dict[str, dict[str, int]] = field(default_factory=dict)
     actions_by_hand_category: dict[str, dict[str, int]] = field(default_factory=dict)
 
+    # Identyfikator i czas opisują wykonanie, nie wpływają na porównanie metryk.
+    evaluation_id: str = field(default="", compare=False)
+    started_at_utc: str = field(default="", compare=False)
+
+    tournament_trials: list[dict] = field(default_factory=list, repr=False, compare=False)
+
+    def report_dict(self) -> dict[str, Any]:
+        return {f.name: getattr(self, f.name) for f in fields(self) if f.name != "tournament_trials"}
+
     def csv_row(self) -> dict[str, Any]:
         """Spłaszcz najważniejsze metryki do formatu wygodnego dla arkusza."""
-        row = {
-            key: value
-            for key, value in asdict(self).items()
-            if key not in {"action_rates", "actions_by_street", "actions_by_hand_category"}
-        }
-        for action_name in ("fold", "check", "call", "raise_half", "raise_pot", "all_in"):
-            row[f"{action_name}_rate"] = self.action_rates.get(action_name)
-        return row
+        return evaluation_row(self.report_dict())
 
 @dataclass(frozen=True)
 class EvaluationSummary:
@@ -255,8 +265,10 @@ class EvaluationAccumulator:
         self.decisions = 0
         self.tournament_wins = 0
         self.hand_wins = 0
+        # Zachowujemy kolumny raportu. Niedozwolona akcja przerywa ewaluację.
         self.illegal_actions = 0
         self.chip_deltas: list[float] = []
+        self.chip_deltas_by_group: dict[int, list[float]] = defaultdict(list)
         self.finishing_positions: list[float] = []
         self.actions: Counter[str] = Counter()
         self.actions_by_street: dict[str, Counter[str]] = defaultdict(Counter)
@@ -267,15 +279,15 @@ class EvaluationAccumulator:
         self.showdowns = 0
         self.showdown_wins = 0
 
-    def record_action(self, observation: np.ndarray, action: int, legal: bool) -> None:
+    def record_action(self, observation: np.ndarray, action: int) -> None:
+        """Zlicz wykonaną akcję na podstawie obserwacji sprzed ruchu."""
+        if not 0 <= action < schema.NUM_ACTIONS:
+            raise ValueError(f"Nieznana akcja: {action}")
         self.decisions += 1
-        self.illegal_actions += not legal
 
         # CHECK/CALL jest jedną akcją modelu, ale raport rozdziela ją na check
         # i call na podstawie kosztu pozostania w rozdaniu.
-        if not 0 <= action < schema.NUM_ACTIONS:
-            action_name = "invalid"
-        elif action == schema.ACTION_CHECK_CALL:
+        if action == schema.ACTION_CHECK_CALL:
             action_name = "call" if observation[schema.TO_CALL_INDEX] > 0.0 else "check"
         else:
             action_name = ACTION_NAMES[action]
@@ -300,6 +312,30 @@ class EvaluationAccumulator:
         *,
         stop_reason: str,
     ) -> None:
+        self._record_outcome(self.tournament_outcome(env, learner, stop_reason=stop_reason))
+
+    @staticmethod
+    def tournament_outcome(env, learner: str, *, stop_reason: str) -> dict:
+        stats = env.opponent_stats.players[learner]
+        position = env.finishing_positions.get(learner)
+        if position is None and stop_reason == "completed":
+            raise RuntimeError(f"Zakończony turniej nie zawiera miejsca ucznia {learner}.")
+        position = float(position) if position is not None else None
+        return {
+            "stop_reason": stop_reason,
+            "position": position,
+            "nps": normalized_placement_score(position, config.NUM_PLAYERS) if position is not None else None,
+            "chip_delta": float(env.tournament_chips[learner] - env.starting_chips),
+            "hands": int(stats.observed_hands),
+            "hand_wins": int(env.hand_wins[learner]),
+            "vpip_hands": int(stats.vpip_hands),
+            "pfr_hands": int(stats.pfr_hands),
+            "showdowns": int(stats.showdowns),
+            "showdown_wins": int(stats.showdown_wins),
+        }
+
+    def _record_outcome(self, trial: dict) -> None:
+        stop_reason = trial["stop_reason"]
         if stop_reason == "completed":
             self.completed_tournaments += 1
         elif stop_reason == "learner_eliminated":
@@ -312,34 +348,56 @@ class EvaluationAccumulator:
         else:
             raise ValueError(f"Nieznany powód zakończenia ewaluacji: {stop_reason}")
 
-        player_stats = env.opponent_stats.players[learner]
-        # Po odpadnięciu ucznia turniej może trwać dalej. Do bb/100 liczymy
-        # wyłącznie rozdania, w których badany gracz faktycznie uczestniczył.
-        self.hands += player_stats.observed_hands
-        self.hand_wins += env.hand_wins[learner]
-
-        chip_delta = float(env.tournament_chips[learner] - env.starting_chips)
-        self.chip_deltas.append(chip_delta)
-
-        # Miejsce ucznia może być znane przed zakończeniem całego turnieju.
-        position = env.finishing_positions.get(learner)
-
+        # Liczymy tylko rozdania, w których badany gracz uczestniczył.
+        self.hands += trial["hands"]
+        self.observed_hands += trial["hands"]
+        for key in ("hand_wins", "vpip_hands", "pfr_hands", "showdowns", "showdown_wins"):
+            setattr(self, key, getattr(self, key) + trial[key])
+        self.chip_deltas.append(trial["chip_delta"])
+        position = trial["position"]
         if position is not None:
             self.finishing_positions.append(position)
+            self.tournament_wins += position == 1.0
 
-            if position == 1.0:
-                self.tournament_wins += 1
+    def record_trial(self, trial: dict) -> None:
+        """Odtwórz agregaty panelu z jednego surowego rekordu."""
+        self._record_outcome(trial)
+        group_id = trial.get("rotation_group")
+        if group_id is not None:
+            self.chip_deltas_by_group[group_id].append(trial["chip_delta"])
+        self.decisions += trial["decisions"]
+        self.illegal_actions += trial["illegal_actions"]
+        self.actions.update(trial["actions"])
+        for street, counts in trial["actions_by_street"].items():
+            self.actions_by_street[street].update(counts)
+        for category, counts in trial["actions_by_hand_category"].items():
+            self.actions_by_category[category].update(counts)
 
-        elif stop_reason == "completed":
-            raise RuntimeError(f"Zakończony turniej nie zawiera miejsca ucznia {learner}.")
+    def _chip_delta_ci95(self, seed_base: int, opponent_suite: str) -> float | None:
+        """Połowa szerokości przybliżonego przedziału 95% dla średniej."""
+        if self.chip_deltas_by_group:
+            groups = list(self.chip_deltas_by_group.values())
+            if len(groups) < 2:
+                return None
+            sums = np.array([sum(group) for group in groups])
+            counts = np.array([len(group) for group in groups])
+            mean = sums.sum() / counts.sum()
+            rng = np.random.default_rng(derive_seed("eval-chip-ci", seed_base, opponent_suite))
+            # Losujemy całe grupy. Ponownie ważymy przez liczbę prób,
+            # bo ostatnia grupa może zawierać mniej niż cztery miejsca.
+            # Partie ograniczają pamięć przy dużych seriach ewaluacji.
+            deviations = []
+            for _ in range(20):
+                indices = rng.integers(len(groups), size=(100, len(groups)))
+                estimates = sums[indices].sum(axis=1) / counts[indices].sum(axis=1)
+                deviations.extend(np.abs(estimates - mean))
+            return float(np.quantile(deviations, 0.95))
 
-        # Tracker środowiska liczy VPIP poprawnie: blind i darmowy check nie są
-        # dobrowolnym wejściem do puli.
-        self.observed_hands += player_stats.observed_hands
-        self.vpip_hands += player_stats.vpip_hands
-        self.pfr_hands += player_stats.pfr_hands
-        self.showdowns += player_stats.showdowns
-        self.showdown_wins += player_stats.showdown_wins
+        # Zgodność z raportami z wcześniejszego protokołu, w którym
+        # każdy turniej miał oddzielny seed i stanowił osobną próbę.
+        if len(self.chip_deltas) < 2:
+            return None
+        return float(1.96 * np.std(self.chip_deltas, ddof=1) / math.sqrt(len(self.chip_deltas)))
 
     def finish(
         self,
@@ -369,11 +427,7 @@ class EvaluationAccumulator:
         
         total_chip_delta = float(sum(self.chip_deltas))
 
-        ci95 = None
-
-        if tournaments >= 2:
-            chip_std = float(np.std(self.chip_deltas, ddof=1))
-            ci95 = 1.96 * chip_std / math.sqrt(tournaments)
+        ci95 = self._chip_delta_ci95(seed_base, opponent_suite)
 
         action_rates = {
             action: _safe_ratio(count, self.decisions)
@@ -433,6 +487,11 @@ class EvaluationAccumulator:
             action_rates=action_rates,
             actions_by_street=_nested_counters_to_dict(self.actions_by_street),
             actions_by_hand_category=_nested_counters_to_dict(self.actions_by_category),
+            reward_mode=config.REWARD_MODE,
+            placement_reward_weight=config.PLACEMENT_REWARD_WEIGHT,
+            evaluation_device=config.EVAL_DEVICE,
+            deterministic_algorithms=config.EVAL_DETERMINISTIC_ALGORITHMS,
+            torch_threads=config.EVAL_WORKER_TORCH_THREADS,
         )
 
 
@@ -460,7 +519,25 @@ class BasePokerEvaluator:
         training_phase: int | str = config.TRAINING_PHASE,
         report_dir: str | Path | None = None,
         inference_mode: str | None = None,
+        training_run_id: str | None = None,
+        training_seed: int | None = None,
+        training_session_id: str | None = None,
+        model_step: int | None = None,
+        model_origin_sha256: str | None = None,
+        model_session_id: str | None = None,
+        expected_baseline_sha256: str | None = None,
+        rotation_scheme: str = GROUPED_ROTATIONS,
     ) -> None:
+        self.training_run_id = training_run_id
+        self.training_seed = training_seed
+        self.training_session_id = training_session_id
+        self.model_step = model_step
+        self.model_origin_sha256 = model_origin_sha256
+        self.model_session_id = model_session_id
+        self.expected_baseline_sha256 = expected_baseline_sha256
+        if rotation_scheme not in (GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS):
+            raise ValueError(f"Nieznany schemat rotacji w ewaluacji: {rotation_scheme!r}")
+        self.rotation_scheme = rotation_scheme
         self.num_tournaments = num_tournaments
         self.model_path = Path(model_path)
         self.baseline_model_path = Path(baseline_model_path) if baseline_model_path else None
@@ -481,6 +558,27 @@ class BasePokerEvaluator:
         raise NotImplementedError("Podklasa musi zaimplementować ładowanie polityki")
 
 
+    def _load_required_policy(self, *, baseline: bool = False, snapshot: Path | None = None):
+        """Przerwij całą walidację, jeśli nie można użyć wymaganych wag."""
+        path = self.baseline_model_path if baseline else self.model_path
+        role = "modelu bazowego" if baseline else "ocenianego modelu"
+        message = f"Nie udało się wczytać {role}: {path}"
+        # Odczyt uszkodzonego pliku może zakończyć się np. EOFError bez
+        # nazwy pliku. Zachowujemy przyczynę także dla procesu równoległego.
+        try:
+            if snapshot is not None:
+                policy = self.load_policy(snapshot)
+            else:
+                policy = self.load_policy(path) if baseline else self.load_policy()
+        except Exception as error:
+            raise RuntimeError(f"{message} ({type(error).__name__})") from error
+
+        # Niektóre implementacje load_policy sygnalizują błąd przez None.
+        # Tylko jawnie losowy gracz może grać bez wczytanej polityki.
+        if policy is None:
+            raise RuntimeError(message)
+        return policy
+
     @evaluation_torch_context()
     def evaluate(
         self,
@@ -491,11 +589,31 @@ class BasePokerEvaluator:
         seed_base: int = config.EVAL_VALIDATION_SEED,
         save_report: bool = True,
         learner_mode: str = "model",
+        evaluation_id: str | None = None,
+        overwrite: bool = False,
     ) -> dict[str, EvaluationResult]:
-        """Uruchom wszystkie wskazane zestawy i zwróć wyniki w pamięci."""
+        """Uruchom ewaluację z nowym UUID lub wskaż własny identyfikator.
+
+        Aby zastąpić istniejący raport, podaj jego evaluation_id oraz
+        overwrite=True przy tym samym etapie, kroku i trybie inferencji.
+        """
+        if overwrite and (not save_report or evaluation_id is None):
+            raise ValueError("Zastąpienie raportu wymaga evaluation_id i save_report=True.")
+        # Wszystkie zestawy w wywołaniu mają jeden UUID, także przy pracy
+        # równoległej. Seed steruje grą i nie służy do identyfikowania raportu.
+        evaluation_id = str(uuid4() if evaluation_id is None else UUID(evaluation_id))
+        started_at_utc = datetime.now(timezone.utc).isoformat()
         if suites is None:
             # Domyślnie uruchamiamy test 'baseline' tylko jeśli podano ścieżkę do modelu bazowego
             suites = tuple(s for s in EVALUATION_SUITES if s != "baseline" or self.baseline_model_path is not None)
+
+        # Tylko None oznacza ustawienia domyślne. Powtórzenie nazwy
+        # nadpisałoby wynik poprzedniej próby w słowniku wyników.
+        if not suites:
+            raise ValueError("Ewaluacja wymaga co najmniej jednego zestawu przeciwników.")
+        duplicates = sorted(name for name, count in Counter(suites).items() if count > 1)
+        if duplicates:
+            raise ValueError(f"Powtórzone zestawy ewaluacyjne: {duplicates}")
 
         unknown = set(suites) - set(EVALUATION_SUITES)
         if unknown:
@@ -512,70 +630,118 @@ class BasePokerEvaluator:
             f"na urządzeniu {self.device}."
         )
 
-        suite_arguments = [
-            (
-                self.__class__,
-                self.num_tournaments,
-                self.model_path,
-                self.baseline_model_path,
-                self.training_phase,
-                self.report_dir,
-                suite,
-                stage,
-                step,
-                # Zestawy dostają rozłączne seedy, a kolejne checkpointy zawsze
-                # używają dokładnie tych samych zakresów.
-                seed_base,
-                learner_mode,
-                self.inference_mode,
+        settings = evaluation_settings()
+        with TemporaryDirectory(prefix="poker-eval-") as directory:
+            staging = Path(directory)
+            model_snapshot, model_ref = stage_weights(
+                self.model_path if save_report and learner_mode == "model" else None,
+                staging, "ocenianego modelu",
             )
-            for suite in suites
-        ]
-
-        if len(suites) > 1 and config.EVAL_NUM_WORKERS > 1:
-            worker_count = min(config.EVAL_NUM_WORKERS, len(suites))
-            # `spawn` jest najbezpieczniejszy na macOS i nie dziedziczy stanu
-            # PyTorch ani środowisk treningowych po procesie głównym.
-            context = multiprocessing.get_context("spawn")
-            with ProcessPoolExecutor(
-                max_workers=worker_count,
-                mp_context=context,
-            ) as executor:
-                evaluated = executor.map(
-                    _evaluate_suite_worker_unpack,
-                    suite_arguments,
+            if model_ref is not None:
+                # Stary opis best.pth jest wiarygodny tylko dla zapisanej sumy wag.
+                known_origin = self.model_origin_sha256 in (None, model_ref["sha256"])
+                model_ref["created_step"] = self.model_step if known_origin else None
+                model_ref["training_session_id"] = (
+                    self.model_session_id or self.training_session_id
+                    if known_origin and self.model_step is not None else None
                 )
-                results = dict(evaluated)
-        else:
-            # W trybie sekwencyjnym wczytujemy model tylko raz. Jest to
-            # szybsze dla pojedynczego zestawu i stanowi lekki fallback dla
-            # środowisk, w których procesy potomne są niedostępne.
-            policy = self.load_policy() if learner_mode == "model" else None
-            baseline_policy = self.load_policy(self.baseline_model_path) if "baseline" in suites else None
+            baseline_snapshot, baseline_ref = stage_weights(
+                self.baseline_model_path if save_report and "baseline" in suites else None,
+                staging, "modelu bazowego",
+            )
+            if baseline_ref is not None and self.expected_baseline_sha256 not in (None, baseline_ref["sha256"]):
+                raise ValueError(f"Niezgodne SHA-256 modelu bazowego: {self.baseline_model_path}")
 
-            if learner_mode == "model" and policy is None:
-                raise RuntimeError(f"Nie udało się wczytać ocenianego modelu: {self.model_path}")
-
-            if "baseline" in suites and baseline_policy is None:
-                raise RuntimeError(f"Nie udało się wczytać modelu bazowego: {self.baseline_model_path}")
-            results = {
-                suite: self._evaluate_suite(
-                    policy,
-                    baseline_policy=baseline_policy,
-                    suite=suite,
-                    stage=stage,
-                    step=step,
-                    seed_base=seed_base,
-                    learner_mode=learner_mode,
+            suite_arguments = [
+                (
+                    self.__class__,
+                    self.num_tournaments,
+                    self.model_path,
+                    self.baseline_model_path,
+                    self.training_phase,
+                    self.report_dir,
+                    suite,
+                    stage,
+                    step,
+                    # Zestawy dostają rozłączne seedy, a kolejne checkpointy zawsze
+                    # używają dokładnie tych samych zakresów.
+                    seed_base,
+                    learner_mode,
+                    self.inference_mode,
+                    model_snapshot,
+                    baseline_snapshot,
+                    self.rotation_scheme,
+                    settings,
                 )
                 for suite in suites
-            }
+            ]
 
-        if save_report:
-            self._save_report(results, stage=stage, step=step)
+            if len(suites) > 1 and config.EVAL_NUM_WORKERS > 1:
+                worker_count = min(config.EVAL_NUM_WORKERS, len(suites))
+                # `spawn` jest najbezpieczniejszy na macOS i nie dziedziczy stanu
+                # PyTorch ani środowisk treningowych po procesie głównym.
+                context = multiprocessing.get_context("spawn")
+                with ProcessPoolExecutor(
+                    max_workers=worker_count,
+                    mp_context=context,
+                ) as executor:
+                    evaluated = executor.map(
+                        _evaluate_suite_worker_unpack,
+                        suite_arguments,
+                    )
+                    results = dict(evaluated)
+            else:
+                # W trybie sekwencyjnym wczytujemy model tylko raz. Jest to
+                # szybsze dla pojedynczego zestawu i stanowi lekki fallback dla
+                # środowisk, w których procesy potomne są niedostępne.
+                policy = self._load_required_policy(snapshot=model_snapshot) if learner_mode == "model" else None
+                baseline_policy = (
+                    self._load_required_policy(baseline=True, snapshot=baseline_snapshot)
+                    if "baseline" in suites else None
+                )
+                results = {
+                    suite: self._evaluate_suite(
+                        policy,
+                        baseline_policy=baseline_policy,
+                        suite=suite,
+                        stage=stage,
+                        step=step,
+                        seed_base=seed_base,
+                        learner_mode=learner_mode,
+                    )
+                    for suite in suites
+                }
+
+            for result in results.values():
+                result.evaluation_id = evaluation_id
+                result.started_at_utc = started_at_utc
+            if save_report:
+                for staged, reference in ((model_snapshot, model_ref), (baseline_snapshot, baseline_ref)):
+                    if reference is not None:
+                        publish_weights(staged, self.report_dir, reference)
+                self._save_report(
+                    results, stage=stage, step=step, overwrite=overwrite,
+                    provenance={
+                        "schema_version": 1,
+                        "code": runtime_provenance(),
+                        "training_run_id": self.training_run_id,
+                        "training_seed": self.training_seed,
+                        "training_session_id": self.training_session_id,
+                        "model": model_ref,
+                        "baseline": baseline_ref,
+                        "recipe": {
+                            "settings": settings,
+                            "seed_scheme_version": SEED_SCHEME_VERSION,
+                            "rotation_scheme": self.rotation_scheme,
+                            "num_tournaments": self.num_tournaments,
+                            "seed_base": seed_base,
+                            "inference_mode": self.inference_mode,
+                        },
+                    },
+                )
         self._print_results(results)
         if save_report:
-            print(f"Raporty: {self.report_dir / 'evaluations_v2.csv'}\n")
+            print(f"Raporty ({evaluation_id}): {self.report_dir / CSV_NAME}\n")
         return results
 
     def _evaluate_suite(
@@ -590,8 +756,11 @@ class BasePokerEvaluator:
         learner_mode: str,
     ) -> EvaluationResult:
         accumulator = EvaluationAccumulator()
+        trials = []
         split_by_stage = {
             "baseline_untrained": "validation",
+            "baseline_phase1": "validation",
+            "baseline_resumed": "validation",
             "baseline_random": "validation",
             "validation": "validation",
             "final_last": "final",
@@ -603,11 +772,15 @@ class BasePokerEvaluator:
         split = split_by_stage[stage]
 
         for tournament_index in range(self.num_tournaments):
-            # Każdy turniej otrzymuje własne ziarno. Uczeń równomiernie zmienia miejsca przy stole.
             seat = tournament_index % config.NUM_PLAYERS
             learner = f"player_{seat}"
-
-            tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, tournament_index)
+            rotation_group = None
+            if self.rotation_scheme == GROUPED_ROTATIONS:
+                # Wszystkie miejsca w grupie dostają tę samą serię talii.
+                rotation_group = tournament_index // config.NUM_PLAYERS
+                tournament_seed = derive_seed("eval-rotation", seed_base, split, suite, rotation_group)
+            else:
+                tournament_seed = derive_seed("eval-tournament", seed_base, split, suite, tournament_index)
             rng = np.random.default_rng(derive_seed("eval-opponents", tournament_seed))
 
             policy_seed = derive_seed("eval-policy", tournament_seed, seat)
@@ -616,6 +789,7 @@ class BasePokerEvaluator:
             opponents = self._opponents_for_tournament(suite, learner, rng)
             self.env.reset(seed=tournament_seed)
 
+            actions = EvaluationAccumulator()
             step_count = 0
             stop_reason = "completed"
             for agent in self.env.agent_iter():
@@ -628,25 +802,34 @@ class BasePokerEvaluator:
                 mask = observation["action_mask"]
                 legal_actions = np.flatnonzero(mask)
 
-                if agent == learner:
-                    action = (
-                        int(rng.choice(legal_actions))
-                        if learner_mode == "random"
-                        else self._policy_action(policy, obs, mask)
-                    )
-                    legal = 0 <= action < len(mask) and bool(mask[action])
-                    accumulator.record_action(obs, action, legal)
-                else:
-                    action = self._opponent_action(
-                        opponents[agent],
-                        legal_actions,
-                        rng,
-                        baseline_policy=baseline_policy,
-                        observation=obs,
-                        mask=mask,  
-                    )
+                try:
+                    if agent == learner:
+                        action = (
+                            int(rng.choice(legal_actions))
+                            if learner_mode == "random"
+                            else self._policy_action(policy, obs, mask)
+                        )
+                    else:
+                        action = self._opponent_action(
+                            opponents[agent],
+                            legal_actions,
+                            rng,
+                            baseline_policy=baseline_policy,
+                            observation=obs,
+                            mask=mask,
+                        )
 
-                self.env.step(action)
+                    self.env.step(action)
+                except IllegalActionError as error:
+                    raise RuntimeError(
+                        f"{suite}, turniej {tournament_index + 1}, seed {tournament_seed}, "
+                        f"gracz {agent}: {error}"
+                    ) from error
+
+                if agent == learner:
+                    # Po step() stół może już pokazywać inne karty lub ulicę.
+                    # obs nadal wskazuje wektor, na którym uczeń podjął decyzję.
+                    actions.record_action(obs, action)
                 step_count += 1
 
                 if 1.0 in self.env.finishing_positions.values():
@@ -665,13 +848,28 @@ class BasePokerEvaluator:
                     stop_reason = "action_limit"
                     break
 
-            accumulator.record_tournament(
-                self.env,
-                learner,
-                stop_reason=stop_reason,
-            )
+            trial = {
+                "panel": suite,
+                "seed_split": split,
+                "tournament_index": tournament_index,
+                "rotation_group": rotation_group,
+                "tournament_seed": tournament_seed,
+                "policy_seed": policy_seed,
+                "learner": learner,
+                "learner_seat": seat,
+                "opponents": opponents,
+                "table_decisions": step_count,
+                "decisions": actions.decisions,
+                "illegal_actions": actions.illegal_actions,
+                "actions": dict(actions.actions),
+                "actions_by_street": _nested_counters_to_dict(actions.actions_by_street),
+                "actions_by_hand_category": _nested_counters_to_dict(actions.actions_by_category),
+                **actions.tournament_outcome(self.env, learner, stop_reason=stop_reason),
+            }
+            trials.append(trial)
+            accumulator.record_trial(trial)
 
-        return accumulator.finish(
+        result = accumulator.finish(
             stage=stage,
             step=step,
             checkpoint=self.model_path,
@@ -682,6 +880,8 @@ class BasePokerEvaluator:
             learner_mode=learner_mode,
             inference_mode=self.inference_mode,
         )
+        result.tournament_trials = trials
+        return result
 
     @staticmethod
     def _policy_action(policy, observation: np.ndarray, mask: np.ndarray) -> int:
@@ -699,7 +899,7 @@ class BasePokerEvaluator:
             if player == learner:
                 continue
             opponents[player] = (
-                str(rng.choice(PHASE1_OPPONENTS, p=PHASE1_WEIGHTS))
+                str(rng.choice(tuple(config.PHASE1_OPPONENT_WEIGHTS), p=tuple(config.PHASE1_OPPONENT_WEIGHTS.values())))
                 if suite == "phase1_mix"
                 else suite
             )
@@ -730,7 +930,7 @@ class BasePokerEvaluator:
             return int(legal_actions[0])
 
         if opponent_type == "mixed":
-            legal_weights = MIXED_ACTION_WEIGHTS[legal_actions]
+            legal_weights = np.asarray(config.MIXED_ACTION_WEIGHTS)[legal_actions]
             probabilities = legal_weights / legal_weights.sum()
             return int(rng.choice(legal_actions, p=probabilities))
 
@@ -745,56 +945,67 @@ class BasePokerEvaluator:
         *,
         stage: str,
         step: int,
+        overwrite: bool = False,
+        provenance: dict | None = None,
     ) -> None:
-        self.report_dir.mkdir(parents=True, exist_ok=True)
-        # Druga wersja raportu rozróżnia prawidłowe zakończenie po limicie
-        # rozdań od awaryjnego limitu akcji. Nie dopisujemy nowych kolumn do
-        # starego CSV, bo powstałby plik z niezgodnym nagłówkiem.
-        csv_path = self.report_dir / "evaluations_v3.csv"
-        rows = [result.csv_row() for result in results.values()]
-        write_header = not csv_path.exists()
-        with csv_path.open("a", newline="", encoding="utf-8") as csv_file:
-            writer = csv.DictWriter(csv_file, fieldnames=list(rows[0]))
-            if write_header:
-                writer.writeheader()
-            writer.writerows(rows)
-
-        # JSON zachowuje szczegółowe rozkłady ulic i kategorii układu, których
-        # nie warto rozpychać na dziesiątki kolumn w głównym pliku CSV.
-        result_mode = next(iter(results.values())).inference_mode
-        report_name = f"{stage}_step_{step:09d}_{result_mode}"
-
-        json_path = self.report_dir / f"{report_name}.json"
-        with json_path.open("w", encoding="utf-8") as json_file:
-            json.dump(
-                {suite: asdict(result) for suite, result in results.items()},
-                json_file,
-                ensure_ascii=False,
-                indent=2,
-            )
-
         summary = summarize_evaluation(results, tuple(results))
+        first = next(iter(results.values()))
 
         summary_payload = {
+            "evaluation_id": first.evaluation_id,
+            "started_at_utc": first.started_at_utc,
             "stage": stage,
             "step": step,
             "algorithm": self.algorithm_name,
             "training_phase": self.training_phase,
-            "learner_mode": next(iter(results.values())).learner_mode,
-            "inference_mode": next(iter(results.values())).inference_mode,
+            "learner_mode": first.learner_mode,
+            "inference_mode": first.inference_mode,
             "evaluation_device": self.device,
             "deterministic_algorithms": config.EVAL_DETERMINISTIC_ALGORITHMS,
             "suites": list(results),
+            "rotation_scheme": self.rotation_scheme,
             "reward_mode": config.REWARD_MODE,
             "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
             "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+            "provenance": provenance,
             **asdict(summary),
         }
 
-        summary_path = self.report_dir / f"{report_name}_summary.json"
-
-        with summary_path.open("w", encoding="utf-8") as file:
-            json.dump(summary_payload, file, ensure_ascii=False, indent=2, allow_nan=False)
+        save_reports(
+            self.report_dir,
+            details={suite: result.report_dict() for suite, result in results.items()},
+            summary=summary_payload,
+            rows=[result.csv_row() for result in results.values()],
+            overwrite=overwrite,
+            tournament_trials=(
+                {
+                    "schema_version": 1,
+                    "evaluation_id": result.evaluation_id,
+                    "training_run_id": self.training_run_id,
+                    "training_seed": self.training_seed,
+                    "training_session_id": self.training_session_id,
+                    "checkpoint_sha256": (provenance["model"] or {}).get("sha256") if provenance else None,
+                    "checkpoint_created_step": (provenance["model"] or {}).get("created_step") if provenance else None,
+                    "baseline_sha256": (provenance["baseline"] or {}).get("sha256") if provenance else None,
+                    "algorithm": self.algorithm_name,
+                    "training_phase": result.training_phase,
+                    "checkpoint": result.checkpoint if result.learner_mode == "model" else None,
+                    "baseline_checkpoint": str(self.baseline_model_path) if trial["panel"] == "baseline" else None,
+                    "stage": stage,
+                    "step": step,
+                    "seed_base": result.seed_base,
+                    "seed_scheme_version": result.seed_scheme_version,
+                    "learner_mode": result.learner_mode,
+                    "inference_mode": result.inference_mode,
+                    "baseline_inference_mode": result.baseline_inference_mode,
+                    "num_players": self.env.num_players,
+                    "big_blind": config.BIG_BLIND,
+                    **trial,
+                }
+                for result in results.values()
+                for trial in result.tournament_trials
+            ),
+        )
 
     @staticmethod
     def _print_results(results: dict[str, EvaluationResult]) -> None:
