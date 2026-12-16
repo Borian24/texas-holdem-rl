@@ -202,6 +202,15 @@ class TexasHoldemTournament(AECEnv):
             if self.debug:
                 print(f"{agent_name} żetony: {player.remained_chips}, na kupce: {player.in_chips}")
 
+        # Krótki BB ustala nominalne minimum preflop. W puli i stackach
+        # nadal księgujemy wyłącznie żetony faktycznie wniesione.
+        game = self.rlcard_env.game
+        bb = (self.dealer_idx + (1 if num_active == 2 else 2)) % num_active
+        self._short_big_blind = bb if game.players[bb].in_chips < game.big_blind else None
+        if self._short_big_blind is not None:
+            game.round.raised[bb] = game.big_blind
+        game.dealer.pot = sum(player.in_chips for player in game.players)
+
         # RLCard przechowuje żądaną wysokość calla, nawet gdy krótki stack nie
         # był w stanie wpłacić całej kwoty. Własna baza ulicy pozwala wyliczać
         # rzeczywiście pobrane żetony z player.in_chips.
@@ -228,6 +237,9 @@ class TexasHoldemTournament(AECEnv):
         game.round.not_playing_num = len(game.players) - len(alive)
         if game.is_over():
             return
+        # Bez rywala do dalszej licytacji wystarczy pokryć faktyczny blind.
+        if len(alive) == 1 and game.stage == Stage.PREFLOP and self._short_big_blind is not None:
+            game.round.raised = [player.in_chips for player in game.players]
         if not alive or (
             len(alive) == 1
             and game.round.raised[alive[0]] >= max(game.round.raised)
@@ -288,6 +300,11 @@ class TexasHoldemTournament(AECEnv):
     def _raise_action_allowed(self, action):
         game = self.rlcard_env.game
         player_id = game.game_pointer
+        if not any(
+            index != player_id and player.status == PlayerStatus.ALIVE
+            for index, player in enumerate(game.players)
+        ):
+            return False
         current_bet = max(game.round.raised)
         last_bet = self._bet_at_last_action.get(player_id)
         if last_bet is not None and current_bet - last_bet < self._min_raise:
@@ -320,6 +337,13 @@ class TexasHoldemTournament(AECEnv):
             float(player.in_chips) - self.street_start_contributions[index]
             for index, player in enumerate(players)
         ]
+
+    def _street_bet(self, contributions):
+        game = self.rlcard_env.game
+        highest = max(contributions)
+        if game.stage == Stage.PREFLOP and self._short_big_blind is not None:
+            highest = max(highest, game.round.raised[self._short_big_blind])
+        return highest
 
     def observe(self, agent):
         cached = self._observation_cache.get(agent)
@@ -372,7 +396,7 @@ class TexasHoldemTournament(AECEnv):
 
         own_player = self.rlcard_env.game.players[rlcard_idx]
         to_call = calculate_to_call(
-            highest_street_contribution=max(street_contributions),
+            highest_street_contribution=self._street_bet(street_contributions),
             own_street_contribution=street_contributions[rlcard_idx],
             own_stack=own_player.remained_chips,
         )
@@ -499,7 +523,7 @@ class TexasHoldemTournament(AECEnv):
         if action in RAISE_ACTIONS and not self._raise_action_allowed(action):
             raise IllegalActionError(
                 f"Turniej {self.tournament_id}, {self.agent_selection}: akcja {action}, "
-                "podbicie poniżej minimum lub licytacja nie została ponownie otwarta."
+                "podbicie niedozwolone w bieżącym stanie licytacji."
             )
 
         # Od tego miejsca akcja zmienia publiczny stan. Żadna obserwacja
@@ -521,7 +545,7 @@ class TexasHoldemTournament(AECEnv):
         player = self.rlcard_env.game.players[rlcard_idx]
         street = self.rlcard_env.game.stage.value
         street_contributions = self._street_contributions()
-        highest_contribution = max(street_contributions)
+        highest_contribution = self._street_bet(street_contributions)
         to_call = calculate_to_call(
             highest_street_contribution=highest_contribution,
             own_street_contribution=street_contributions[rlcard_idx],

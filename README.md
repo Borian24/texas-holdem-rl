@@ -363,6 +363,19 @@ przebiegów i budżet interakcji należy ustalić dla obu algorytmów przed
 uruchomieniem eksperymentu. Przebiegi z nieznanym kosztem wcześniejszej
 rozgrzewki nie służą do porównania pełnego kosztu.
 
+Pełny checkpoint zawiera też najlepsze dotychczasowe wagi, wybrane przez
+walidację, wraz z SHA-256 i krokiem ich zapisu. Przy wznowieniu w innym
+katalogu te same wagi trafiają do oceny `final_best`, chyba że nowy model
+poprawi rekord. Przy starszym checkpoincie trener próbuje odzyskać wagi
+z katalogu źródłowego. Jeśli nie odnajdzie odpowiadających wag, zgłasza
+ostrzeżenie i rozpoczyna ranking od nowa.
+
+Test techniczny kolektora kończy epizod po maksymalnie 5000 decyzji ucznia
+(`EVAL_SMOKE_MAX_LEARNER_DECISIONS`). Osiągnięcie limitu oznacza ucięcie
+epizodu bez dopisywania miejsca turniejowego. Limit dotyczy kolektora
+testowego trenerów. Walidacja i ocena końcowa mają własne limity.
+
+
 ## Ewaluacja
 
 Identyfikator przebiegu jest wspólny dla sesji po pełnym wznowieniu.

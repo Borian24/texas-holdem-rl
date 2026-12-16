@@ -17,6 +17,49 @@ class RaiseRulesTests(unittest.TestCase):
         env.step(action)
         self.assertEqual(player.in_chips - before, amount)
 
+    def _deal_with_stacks(self, stacks):
+        env = TexasHoldemTournament()
+        env.reset(seed=10)
+        env.opponent_stats.finish_hand(showdown_players=(), winners=())
+        env.tournament_chips.update(zip(env.possible_agents, stacks))
+        env._start_new_hand()
+        return env
+
+    def test_short_big_blind_preserves_nominal_call_and_real_pot(self):
+        env = self._deal_with_stacks([200, 200, 1, 399])
+        game = env.rlcard_env.game
+        self.assertEqual(env.agent_selection, "player_3")
+        self.assertAlmostEqual(env.observe("player_3")["observation"][schema.TO_CALL_INDEX], 2 / 800)
+        self.assertEqual(game.dealer.pot, 2)
+        self.assert_mask(env, [1, 1, 0, 0, 1])
+        self.pay(env, schema.ACTION_CHECK_CALL, 2)
+        self.assertEqual(game.players[2].in_chips, 1)
+        self.assertEqual(game.dealer.pot, 4)
+        self.pay(env, schema.ACTION_RAISE_POT, 4)
+        self.assertEqual(max(game.round.raised), 4)
+
+    def test_short_big_blind_in_heads_up_does_not_require_unmatched_call(self):
+        env = TexasHoldemTournament()
+        env.reset(seed=10)
+        env.opponent_stats.finish_hand(showdown_players=(), winners=())
+        env.tournament_chips.update(player_0=799, player_1=1, player_2=0, player_3=0)
+        env.terminations.update(player_2=True, player_3=True)
+        env._start_new_hand()
+        self.assertGreaterEqual(env.completed_hands, 1)
+        self.assertEqual(sum(env.tournament_chips.values()), 800)
+
+    def test_lone_player_facing_an_all_in_can_only_fold_or_call(self):
+        env = self._deal_with_stacks([300, 200, 200, 100])
+        env.step(schema.ACTION_ALL_IN)
+        env.step(schema.ACTION_FOLD)
+        env.step(schema.ACTION_FOLD)
+        self.assertEqual(env.agent_selection, "player_2")
+        self.assert_mask(env, [1, 1, 0, 0, 0])
+        with self.assertRaises(IllegalActionError):
+            env.step(schema.ACTION_ALL_IN)
+        self.pay(env, schema.ACTION_CHECK_CALL, 98)
+        self.assertEqual(sum(env.tournament_chips.values()), 800)
+
     def test_blinds_and_minimum_after_a_full_raise(self):
         env = TexasHoldemTournament()
         env.reset(seed=10)

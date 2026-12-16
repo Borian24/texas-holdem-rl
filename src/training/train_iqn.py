@@ -147,7 +147,6 @@ class IQNPokerTrainer(BasePokerTrainer):
                 algorithm._iter = int(resume_payload["algorithm_iteration"])
                 self.starting_step = int(resume_payload["completed_env_steps"])
 
-                self.best_validation_score = float(resume_payload.get("best_validation_score", float("-inf")))
                 saved_tau = int(resume_payload.get("epsilon_tau", config.IQN_EPS_TAU))
                 if saved_tau != self.epsilon_tau:
                     raise ValueError(f"Checkpoint korzystał z innego tau: {saved_tau:,}, obecnie {self.epsilon_tau:,}.")
@@ -171,6 +170,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         if resume_payload is not None and "algorithm_state" in resume_payload:
             self.restore_tournament_seed_states(resume_payload)
+            self.restore_best_checkpoint(resume_payload)
 
         self.prepare_phase2_baseline(policy_learner, resume_payload)
 
@@ -291,7 +291,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             show_progress=False,
         )
 
-        if self.starting_step == 0:
+        if self.starting_step == 0 and not (resume_payload and "algorithm_state" in resume_payload):
             self.run_initial_evaluation(learner_policy=algorithm.policy)
         else:
             self._preserve_existing_checkpoints()
@@ -396,7 +396,13 @@ if __name__ == "__main__":
         for worker_index in range(config.IQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="iqn", worker_index=worker_index)
+        partial(
+            make_learner_env,
+            derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index),
+            algo_name="iqn",
+            worker_index=worker_index,
+            max_learner_decisions=config.EVAL_SMOKE_MAX_LEARNER_DECISIONS,
+        )
         for worker_index in range(config.IQN_NUM_TEST_ENVS)
     ]
     

@@ -1,12 +1,16 @@
 """Stała baza fazy 2 (#68). Testy zatrzymują inicjalizację przed kolektorem."""
 
+import json
 import tempfile
 import unittest
+from types import SimpleNamespace
 from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 
 import torch
+
+import config
 from tianshou.env import DummyVectorEnv
 
 from training import train_ppo, train_iqn, train_sac
@@ -65,6 +69,13 @@ class Phase2BaselineTests(unittest.TestCase):
                 baseline = root / "phase2" / "baseline.pth"
                 self.assertEqual(trainer.baseline_model_path, baseline)
                 digest = sha256(baseline.read_bytes()).hexdigest()
+                candidate = root / "phase2" / "step_000000250.pth"
+                torch.save(model.policy.state_dict(), candidate)
+                results = {suite: SimpleNamespace(
+                    tournaments=1, resolved_tournaments=1, normalized_placement_score=0.4, step=250,
+                ) for suite in config.VALIDATION_SUITES}
+                trainer._update_best_checkpoint(results, candidate)
+                winning_digest = sha256(candidate.read_bytes()).hexdigest()
                 # Uczeń ma się różnić od bazy, żeby wykryć nadpisanie jego wag.
                 with torch.no_grad():
                     next(model.policy.parameters()).add_(1)
@@ -88,6 +99,10 @@ class Phase2BaselineTests(unittest.TestCase):
                 # także gdy plik fazy 1 miał inną nazwę niż baseline.pth.
                 self.initialize(*spec, 2, root / "phase2", resume_path=checkpoint, base_model_path=source)
                 source.unlink()
+                (root / "phase2" / "best.pth").unlink()
+                (root / "phase2" / "best_origin.json").unlink()
+                (root / "resumed").mkdir()
+                (root / "resumed" / "best.pth").write_bytes(b"stale weights")
                 resumed, learner = self.initialize(*spec, 2, root / "resumed", resume_path=checkpoint)
                 self.assertEqual(resumed.starting_step, 500)
                 self.assertEqual(resumed.baseline_model_path, root / "resumed" / "baseline.pth")
@@ -95,14 +110,51 @@ class Phase2BaselineTests(unittest.TestCase):
                 torch.testing.assert_close(learner.policy.state_dict(), model.policy.state_dict())
                 opponent = spec[3](model_path=resumed.baseline_model_path).load_policy()
                 torch.testing.assert_close(opponent.state_dict(), initial.policy.state_dict())
-                torch.save(learner.policy.state_dict(), resumed.checkpoint_dir / "best.pth")
+                self.assertAlmostEqual(resumed.best_validation_score, 0.4)
+                self.assertEqual(sha256((resumed.checkpoint_dir / "best.pth").read_bytes()).hexdigest(), winning_digest)
                 with patch.object(spec[3], "evaluate", autospec=True, return_value={}) as evaluate:
                     resumed.run_final_evaluation(learner_policy=learner.policy, env_step=500)
                 self.assertEqual([c.kwargs["stage"] for c in evaluate.call_args_list],
                                  ["final_last", "final_best"])
+                best_evaluator = evaluate.call_args_list[-1].args[0]
+                self.assertEqual(best_evaluator.model_step, 250)
+                self.assertEqual(best_evaluator.model_origin_sha256, winning_digest)
                 for call in evaluate.call_args_list:
                     self.assertEqual(call.args[0].baseline_model_path, resumed.baseline_model_path)
                     self.assertEqual(call.kwargs["suites"].count("baseline"), 1)
+
+    def test_legacy_best_requires_matching_run_and_hash(self):
+        trainer = BasePokerTrainer.__new__(BasePokerTrainer)
+        source = self.root / "source"
+        sessions = source / "training_sessions"
+        sessions.mkdir(parents=True)
+        trainer.checkpoint_dir = self.root / "resumed"
+        trainer.resume_path = source / "training_state.pth"
+        trainer._existing_checkpoints_preserved = False
+        weights = b"legacy best weights"
+        (source / "best.pth").write_bytes(weights)
+        (source / "best_origin.json").write_text(json.dumps({
+            "step": 25, "sha256": sha256(weights).hexdigest(), "training_session_id": "session-1",
+        }))
+        session = sessions / "session-1.json"
+        session.write_text(json.dumps({"run_id": "other-run"}))
+        payload = {
+            "completed_env_steps": 50,
+            "best_validation_score": 0.8,
+            "training_session": {"run_id": "expected-run"},
+        }
+        trainer.restore_best_checkpoint(payload)
+        self.assertEqual(trainer.best_validation_score, float("-inf"))
+        self.assertFalse((trainer.checkpoint_dir / "best.pth").exists())
+
+        session.write_text(json.dumps({"run_id": "expected-run"}))
+        trainer.restore_best_checkpoint(payload)
+        self.assertEqual(trainer.best_validation_score, 0.8)
+        self.assertEqual((trainer.checkpoint_dir / "best.pth").read_bytes(), weights)
+
+        (source / "best.pth").write_bytes(b"corrupted")
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            trainer.restore_best_checkpoint(payload)
 
     def test_missing_corrupt_or_different_reference_is_rejected(self):
         trainer = BasePokerTrainer.__new__(BasePokerTrainer)

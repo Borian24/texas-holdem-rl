@@ -59,8 +59,13 @@ class PokerLearnerEnv(gym.Env):
         initial_seed: int | None = None,
         algo_name: str = "ppo",
         worker_index: int = 0,
+        max_learner_decisions: int | None = None,
     ) -> None:
         super().__init__()
+        if max_learner_decisions is not None and max_learner_decisions < 1:
+            raise ValueError("Limit decyzji ucznia musi być dodatni.")
+        self.max_learner_decisions = max_learner_decisions
+        self.learner_decisions = 0
         self.learner = learner
         self.algo_name = algo_name
         self.poker_env = TexasHoldemTournament(
@@ -265,6 +270,7 @@ class PokerLearnerEnv(gym.Env):
         poker_options = {**(options or {}), "starting_button": starting_button}
         self.poker_env.reset(seed=effective_seed, options=poker_options)
         self.total_table_actions = 0
+        self.learner_decisions = 0
         self._pending_opening_reward = 0.0
         self.opponent_styles = {
             agent: str(
@@ -332,17 +338,19 @@ class PokerLearnerEnv(gym.Env):
         reward += opponent_reward + opening_reward
         table_actions_this_step = 1 + opponent_actions
 
+        self.learner_decisions += 1
         terminated = bool(self.poker_env.terminations.get(self.learner, False))
         truncated = bool(self.poker_env.truncations.get(self.learner, False))
+        decision_limit = not terminated and not truncated and self._decision_limit_reached()
+        info = self._info(table_actions_this_step=table_actions_this_step, opening_reward=opening_reward)
+        if decision_limit:
+            info["stop_reason"] = "learner_decision_limit"
         return (
             self._learner_observation(),
             float(reward),
             terminated,
-            truncated,
-            self._info(
-                table_actions_this_step=table_actions_this_step,
-                opening_reward=opening_reward,
-            ),
+            truncated or decision_limit,
+            info,
         )
 
     def _play_opponents_until_learner(self) -> tuple[float, int]:
@@ -416,10 +424,14 @@ class PokerLearnerEnv(gym.Env):
 
         raise RuntimeError(f"Nieobsługiwana osobowość przeciwnika: {style!r}")
 
+    def _decision_limit_reached(self) -> bool:
+        return self.max_learner_decisions is not None and self.learner_decisions >= self.max_learner_decisions
+
     def _learner_finished(self) -> bool:
         return bool(
             self.poker_env.terminations.get(self.learner, False)
             or self.poker_env.truncations.get(self.learner, False)
+            or self._decision_limit_reached()
         )
 
     def _learner_observation(self) -> dict[str, np.ndarray]:
@@ -444,6 +456,15 @@ class PokerLearnerEnv(gym.Env):
 
 
 def make_learner_env(
-    initial_seed: int | None = None, algo_name: str = "ppo", *, worker_index: int = 0
+    initial_seed: int | None = None,
+    algo_name: str = "ppo",
+    *,
+    worker_index: int = 0,
+    max_learner_decisions: int | None = None,
 ) -> PokerLearnerEnv:
-    return PokerLearnerEnv(initial_seed=initial_seed, algo_name=algo_name, worker_index=worker_index)
+    return PokerLearnerEnv(
+        initial_seed=initial_seed,
+        algo_name=algo_name,
+        worker_index=worker_index,
+        max_learner_decisions=max_learner_decisions,
+    )

@@ -72,6 +72,7 @@ AGGRESSIVE_ACTION_WEIGHTS = (0.05, 0.15, 0.30, 0.40, 0.10)
 # turniej wystarcza do wykrycia awarii połączenia model–środowisko. Wynik tego
 # testu nie służy do oceny jakości; rzetelna ewaluacja używa osobnego interwału.
 EVAL_SMOKE_TOURNAMENTS = 1
+EVAL_SMOKE_MAX_LEARNER_DECISIONS = 5_000
 
 # Domyślny interwał zachowujemy dla wieloagentowego PPO. DQN nadpisuje go
 # interwałem liczonym w swoich decyzjach, zdefiniowanym niżej.

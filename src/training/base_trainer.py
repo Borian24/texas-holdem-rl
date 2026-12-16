@@ -2,6 +2,7 @@
 from __future__ import annotations
 import os
 import json
+import math
 from uuid import uuid4
 from copy import deepcopy
 from hashlib import sha256
@@ -18,7 +19,7 @@ from tianshou.env import PettingZooEnv, SubprocVectorEnv
 
 import config
 from checkpoints import load_policy_state
-from experiment_provenance import config_snapshot, file_sha256, runtime_provenance, write_json
+from experiment_provenance import atomic_write, config_snapshot, file_sha256, runtime_provenance, write_json
 from evaluation.evaluator import GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS, summarize_evaluation
 from environment import TexasHoldemTournament
 from paths import algorithm_checkpoint_dir, ensure_output_directories
@@ -175,6 +176,7 @@ class BasePokerTrainer:
         self.next_evaluation_step = evaluation_interval_steps
         self.validation_rotation_scheme = GROUPED_ROTATIONS
         self.best_validation_score = float("-inf")
+        self._best_checkpoint = None
         self._existing_checkpoints_preserved = False
         ensure_output_directories()
         self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
@@ -383,6 +385,7 @@ class BasePokerTrainer:
     def save_training_checkpoint(self, algorithm, env_step, path, **kwargs):
         budget = self.decision_budget(env_step)
         kwargs["decision_budget"] = budget
+        kwargs["best_checkpoint"] = self._best_checkpoint
         kwargs["training_session"] = getattr(self, "training_session", None)
         kwargs["tournament_seed_states"] = {
             "train": self.train_envs.get_env_attr("tournament_seed_state"),
@@ -509,6 +512,47 @@ class BasePokerTrainer:
             raise ValueError(f"Nieznany zapisany schemat rotacji: {rotation!r}")
         self.validation_rotation_scheme = rotation
 
+    def _write_best_checkpoint(self, snapshot: dict) -> None:
+        atomic_write(self.checkpoint_dir / "best.pth", snapshot["weights"])
+        write_json(self.checkpoint_dir / "best_origin.json", snapshot["origin"])
+        self._best_checkpoint = snapshot
+
+    def restore_best_checkpoint(self, payload: dict) -> None:
+        """Odtwórz najlepsze wagi wraz z rekordem zapisanym w pełnym stanie."""
+        score = float(payload.get("best_validation_score", float("-inf")))
+        snapshot = payload.get("best_checkpoint")
+        if "best_checkpoint" not in payload and math.isfinite(score):
+            # Starsze stany trzymały wagi jedynie w katalogu źródłowym.
+            path = checkpoint_asset(Path(self.resume_path), "best.pth")
+            origin_path = path.with_name("best_origin.json")
+            if path.is_file() and origin_path.is_file():
+                origin = json.loads(origin_path.read_text(encoding="utf-8"))
+                step = origin.get("step")
+                run_id = (payload.get("training_session") or {}).get("run_id")
+                session_id = origin.get("training_session_id")
+                same_run = not run_id
+                if run_id and isinstance(session_id, str) and Path(session_id).name == session_id:
+                    session_path = checkpoint_asset(Path(self.resume_path), "training_sessions") / f"{session_id}.json"
+                    if session_path.is_file():
+                        session = json.loads(session_path.read_text(encoding="utf-8"))
+                        same_run = session.get("run_id") == run_id
+                if same_run and type(step) is int and 0 <= step <= payload["completed_env_steps"]:
+                    snapshot = {"weights": path.read_bytes(), "origin": origin}
+
+        if snapshot is None:
+            if math.isfinite(score):
+                print("[UWAGA] Brak zapisanych najlepszych wag. Ranking walidacyjny zaczyna się od nowa.")
+            self.best_validation_score = float("-inf")
+            self._best_checkpoint = None
+            return
+
+        if not math.isfinite(score) or sha256(snapshot["weights"]).hexdigest() != snapshot["origin"]["sha256"]:
+            raise ValueError("Niezgodny wynik lub SHA-256 najlepszych wag w stanie treningu.")
+
+        self._preserve_existing_checkpoints()
+        self._write_best_checkpoint(snapshot)
+        self.best_validation_score = score
+
     def _update_best_checkpoint(self, results, checkpoint_path: Path) -> None:
         """Wybiera najlepszy checkpoint według walidacyjnego Macro-NPS."""
 
@@ -529,16 +573,15 @@ class BasePokerTrainer:
         score = summary.macro_nps
 
         if score > self.best_validation_score:
-            best_path = self.checkpoint_dir / "best.pth"
-            temporary_path = self.checkpoint_dir / "best.pth.tmp"
-
-            shutil.copy2(checkpoint_path, temporary_path)
-            temporary_path.replace(best_path)
+            weights = checkpoint_path.read_bytes()
             result = next(iter(results.values()))
-            write_json(self.checkpoint_dir / "best_origin.json", {
-                "step": result.step,
-                "sha256": file_sha256(best_path),
-                "training_session_id": getattr(self, "training_session_id", None),
+            self._write_best_checkpoint({
+                "weights": weights,
+                "origin": {
+                    "step": result.step,
+                    "sha256": sha256(weights).hexdigest(),
+                    "training_session_id": getattr(self, "training_session_id", None),
+                },
             })
 
             self.best_validation_score = score
@@ -615,6 +658,7 @@ class BasePokerTrainer:
         self._preserve_existing_checkpoints()
         (self.checkpoint_dir / "best.pth").unlink(missing_ok=True)
         self.best_validation_score = float("-inf")
+        self._best_checkpoint = None
         checkpoint_path = self.checkpoint_dir / "step_000000000.pth"
         torch.save(learner_policy.state_dict(), checkpoint_path)
         evaluator = self.evaluator_class(
@@ -668,6 +712,9 @@ class BasePokerTrainer:
             archive_dir.mkdir(parents=True, exist_ok=False)
             for checkpoint in existing:
                 shutil.copy2(checkpoint, archive_dir / checkpoint.name)
+            origin = self.checkpoint_dir / "best_origin.json"
+            if (archive_dir / "best.pth").is_file() and origin.is_file():
+                shutil.copy2(origin, archive_dir / origin.name)
             print(
                 f"[ARCHIWUM] Zachowano {len(existing)} poprzednich checkpointów "
                 f"w '{archive_dir}'."
@@ -712,9 +759,10 @@ class BasePokerTrainer:
         # Oceniamy go na tych samych, nowych seedach co model końcowy, aby ich
         # porównanie nie zależało od szczęścia w rozdaniach.
         best_path = self.checkpoint_dir / "best.pth"
-        if best_path.exists() and best_path != final_path:
-            origin_path = self.checkpoint_dir / "best_origin.json"
-            origin = json.loads(origin_path.read_text()) if origin_path.is_file() else {}
+        if self._best_checkpoint is not None:
+            origin = self._best_checkpoint["origin"]
+            if not best_path.is_file() or file_sha256(best_path) != origin["sha256"]:
+                self._write_best_checkpoint(self._best_checkpoint)
             best_evaluator = self.evaluator_class(
                 num_tournaments=config.FINAL_EVAL_TOURNAMENTS_PER_SUITE,
                 model_path=best_path,
