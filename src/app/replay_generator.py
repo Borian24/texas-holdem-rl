@@ -74,7 +74,7 @@ def load_agent(agent_cfg: dict, env, device="cpu"):
     path = agent_cfg.get("path", None)
     
     action_space = env.action_space("player_0")
-    observation_space = env.observation_space("player_0")
+    observation_space = env.observation_space("player_0")["observation"]
 
     # 1. Proste boty Heurystyczne / Losowe
     if agent_type in ["passive", "aggressive", "mixed", "random"]:
@@ -176,8 +176,9 @@ def record_tournament(seats_config, output_file="tournament_history.json"):
     original_showdown = env._get_showdown_result
     showdown_data = {}
 
-    def wrapped_showdown():
-        showdown_players, winners = original_showdown()
+    def wrapped_showdown(pot_winners):
+        result = original_showdown(pot_winners)
+        showdown_players, winners = result
         game = env.rlcard_env.game
         
         # Odrębna obsługa zwycięstwa przez fold (winners jest puste)
@@ -211,7 +212,7 @@ def record_tournament(seats_config, output_file="tournament_history.json"):
             }
         showdown_data["hands"] = hands_eval
         
-        return showdown_players, winners
+        return result
         
     env._get_showdown_result = wrapped_showdown
     

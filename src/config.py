@@ -10,6 +10,7 @@ TRAINING_DECISIONS = TRAINING_DECISIONS_BY_PHASE[TRAINING_PHASE]
 
 
 ACTION_SPACE = 5                    # nie zmieniać
+ACTION_SIZING_VERSION = 2           # wersja semantyki akcji, nie hiperparametr
 STARTING_CHIPS = 200                # nie zmieniać
 NUM_PLAYERS = 4                     # nie zmieniać
 
@@ -72,6 +73,7 @@ AGGRESSIVE_ACTION_WEIGHTS = (0.05, 0.15, 0.30, 0.40, 0.10)
 # turniej wystarcza do wykrycia awarii połączenia model–środowisko. Wynik tego
 # testu nie służy do oceny jakości; rzetelna ewaluacja używa osobnego interwału.
 EVAL_SMOKE_TOURNAMENTS = 1
+EVAL_SMOKE_MAX_LEARNER_DECISIONS = 5_000
 
 # Domyślny interwał zachowujemy dla wieloagentowego PPO. DQN nadpisuje go
 # interwałem liczonym w swoich decyzjach, zdefiniowanym niżej.
@@ -84,6 +86,14 @@ EVAL_TOURNAMENTS_PER_SUITE = 200
 FINAL_EVAL_TOURNAMENTS_PER_SUITE = 200
 EVAL_VALIDATION_SEED = 20_260
 EVAL_FINAL_SEED = 90_260
+
+# "independent": każdy turniej ma własny seed talii.
+# "shared_seed": kolejne cztery miejsca ucznia współdzielą seed talii,
+# a przedział ufności grupuje te próby.
+EVAL_ROTATION_SCHEME = "independent"
+
+if EVAL_ROTATION_SCHEME not in {"independent", "shared_seed"}:
+    raise ValueError(f"Nieznany schemat rotacji ewaluacji: {EVAL_ROTATION_SCHEME!r}")
 
 # Cztery niezależne zestawy przeciwników są liczone jednocześnie. Każdy proces
 # ma własne środowisko i kopię małej sieci, więc nie współdzieli zmiennego stanu
@@ -105,6 +115,16 @@ EVAL_INFERENCE_MODES = {
     "dqn": "greedy",
     "iqn": "greedy",
 }
+
+# Osobna rola: zamrożeni rywale w treningu fazy 2.
+# IQN może również losować akcję według Q i ustawionej temperatury.
+HISTORICAL_INFERENCE_MODES = {
+    "ppo": "stochastic",
+    "sac": "stochastic",
+    "dqn": "greedy",
+    "iqn": "greedy",
+}
+HISTORICAL_SAMPLING_TEMPERATURES = {"ppo": 1.0, "sac": 1.0, "iqn": 0.01}
 
 # RLCard używa blindów 1/2. Jawna wartość big blinda pozwala raportować
 # standardową pokerową metrykę bb/100.

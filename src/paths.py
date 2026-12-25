@@ -29,8 +29,8 @@ def tensorboard_run_dir(algo_name: str, run_name: str) -> Path:
     return LOG_DIR / algo_name / run_name
 
 
-def evaluation_dir(algo_name: str) -> Path:
-    """Return the directory containing reports for one algorithm."""
+def algorithm_checkpoint_dir(algo_name: str) -> Path:
+    """Return the default checkpoint directory for a supported algorithm."""
     checkpoint_dirs = {
         "dqn": DQN_CHECKPOINT_DIR,
         "ppo": PPO_CHECKPOINT_DIR,
@@ -38,9 +38,14 @@ def evaluation_dir(algo_name: str) -> Path:
         "iqn": IQN_CHECKPOINT_DIR,
     }
     try:
-        return checkpoint_dirs[algo_name] / "evaluations"
+        return checkpoint_dirs[algo_name]
     except KeyError as error:
         raise ValueError(f"Unknown algorithm: {algo_name}") from error
+
+
+def evaluation_dir(algo_name: str) -> Path:
+    """Return the directory containing reports for one algorithm."""
+    return algorithm_checkpoint_dir(algo_name) / "evaluations"
 
 
 def ensure_output_directories() -> None:

@@ -29,6 +29,7 @@ from tianshou.utils.net.discrete import ImplicitQuantileNetwork
 import torch.nn as nn
 from io import BytesIO
 from seeding import derive_seed
+from training.historical_inference import historical_inference_settings, select_historical_action
 
 
 
@@ -57,8 +58,14 @@ class PokerLearnerEnv(gym.Env):
         opponent_weights: Mapping[str, float] | None = None,
         initial_seed: int | None = None,
         algo_name: str = "ppo",
+        worker_index: int = 0,
+        max_learner_decisions: int | None = None,
     ) -> None:
         super().__init__()
+        if max_learner_decisions is not None and max_learner_decisions < 1:
+            raise ValueError("Limit decyzji ucznia musi być dodatni.")
+        self.max_learner_decisions = max_learner_decisions
+        self.learner_decisions = 0
         self.learner = learner
         self.algo_name = algo_name
         self.poker_env = TexasHoldemTournament(
@@ -92,13 +99,19 @@ class PokerLearnerEnv(gym.Env):
         self._rng = np.random.default_rng()
         self._initial_seed = initial_seed
         self._episode_number = 0
+        self._worker_index = worker_index
         self.opponent_styles: dict[str, str] = {}
         self.total_table_actions = 0
+        self._pending_opening_reward = 0.0
 
         # Pamięć dla modeli Self-Play ---
 
         self.historical_models: list[tuple[int, nn.Module]] = []
         self.next_historical_model_id = 0
+        self._last_historical_update_step = None
+        self._historical_settings = historical_inference_settings(algo_name)
+        self._historical_rng = torch.Generator(device="cpu")
+        self._historical_seed = self._historical_rng.seed()
         self.historical_opponents: dict[str, tuple[int, nn.Module]] = {}
 
         self.max_historical = getattr(config, "PHASE2_MAX_HISTORICAL_MODELS", 100)
@@ -106,10 +119,11 @@ class PokerLearnerEnv(gym.Env):
         # Tianshou rozpoznaje maskowanie akcji po nazwach ``obs`` i ``mask``.
         # Wektor pozostaje dokładnie tym samym 222-elementowym wektorem, który
         # zwraca środowisko pokerowe; zmienia się tylko nazwa pól adaptera.
+        poker_space = self.poker_env.observation_space(learner)
         self.observation_space = gym.spaces.Dict(
             {
-                "obs": self.poker_env.observation_space(learner),
-                "mask": gym.spaces.MultiBinary(config.ACTION_SPACE),
+                "obs": poker_space["observation"],
+                "mask": poker_space["action_mask"],
             }
         )
         self.action_space = gym.spaces.Discrete(config.ACTION_SPACE)
@@ -160,9 +174,44 @@ class PokerLearnerEnv(gym.Env):
 
 
     @property
+    def historical_model_update(self) -> int | None:
+        return self._last_historical_update_step
+
+    @historical_model_update.setter
+    def historical_model_update(self, update: tuple[int, dict]) -> None:
+        step, weights = update
+        # Ponowiona publikacja po przerwaniu może trafić do workera, który
+        # już otrzymał model. Nie dodajemy kolejnej kopii ani nie losujemy
+        # ponownie modelu do usunięcia z pełnej puli.
+        if self._last_historical_update_step == step:
+            return
+        if self._last_historical_update_step is not None and step < self._last_historical_update_step:
+            raise ValueError("Próba cofnięcia aktualizacji puli historycznej.")
+        self.new_historical_model_weights = weights
+        self._last_historical_update_step = step
+
+    @property
+    def historical_inference_metadata(self) -> dict:
+        return {
+            **self._historical_settings,
+            "seed": self._historical_seed,
+            "seed_domain": "historical-policy",
+            "policy_ids": [model_id for model_id, _ in self.historical_models],
+            "opponent_policy_ids": {
+                agent: model_id for agent, (model_id, _) in self.historical_opponents.items()
+            },
+        }
+
+    @property
     def historical_pool_state(self) -> bytes:
         members = [(model_id, model.state_dict()) for model_id, model in self.historical_models]
-        state = {"members": members, "next_id": self.next_historical_model_id}
+        state = {
+            "members": members,
+            "next_id": self.next_historical_model_id,
+            "last_update_step": self._last_historical_update_step,
+            "inference": self.historical_inference_metadata,
+            "inference_rng": self._historical_rng.get_state(),
+        }
 
         with BytesIO() as buffer:
             torch.save(state, buffer)
@@ -182,33 +231,35 @@ class PokerLearnerEnv(gym.Env):
         if len(set(ids)) != len(ids) or min(ids) < 0 or next_id <= max(ids):
             raise ValueError("Checkpoint zawiera niepoprawne identyfikatory modeli historycznych.")
 
+        inference = state.get("inference")
+        settings = historical_inference_settings(
+            self.algo_name, saved=inference, legacy=inference is None
+        )
         restored = [(model_id, self._build_historical_model(weights)) for model_id, weights in members]
+        if inference is not None:
+            self._historical_rng.set_state(state["inference_rng"])
+            self._historical_seed = inference["seed"]
+        self._historical_settings = settings
         self.historical_models = restored
         self.next_historical_model_id = next_id
-    
+        self._last_historical_update_step = state.get("last_update_step")
 
     def _get_nn_action(self, model: nn.Module, obs: np.ndarray, mask: np.ndarray) -> int:
-        with torch.no_grad():
+        with torch.inference_mode():
             obs_tensor = torch.as_tensor(obs, dtype=torch.float32).unsqueeze(0)
-            mask_tensor = torch.as_tensor(mask, dtype=torch.bool).unsqueeze(0)
-            
             if self.algo_name == "iqn":
-                # Kształt out to (batch, action_dim, sample_size), np. (1, 5, 32)
-                (out, _), _ = model(obs_tensor, sample_size=config.IQN_SAMPLE_SIZE)
-                logits = out.mean(dim=2) # Uśredniamy kwantyle, żeby dostać Q-values
-                
-                temperature = 0.01
-                logits = logits / temperature
+                # IQN Tianshou pobiera kwantyle z domyślnego generatora CPU.
+                # Podstawiamy stan rywali tylko na czas forward, bez zmiany RNG ucznia.
+                with torch.random.fork_rng(devices=[]):
+                    torch.random.set_rng_state(self._historical_rng.get_state())
+                    (quantiles, _), _ = model(
+                        obs_tensor, sample_size=self._historical_settings["iqn_sample_size"]
+                    )
+                    self._historical_rng.set_state(torch.random.get_rng_state())
+                scores = quantiles.mean(dim=2)
             else:
-                # Dla PPO i SAC model od razu zwraca poprawne, znormalizowane logity
-                logits, _ = model(obs_tensor)
-                
-            # Maskowanie niedozwolonych akcji
-            logits = torch.where(mask_tensor, logits, torch.tensor(-1e9))
-            dist = torch.distributions.Categorical(logits=logits)
-            action = dist.sample().item()
-            
-        return int(action)
+                scores, _ = model(obs_tensor)
+            return select_historical_action(scores[0], mask, self._historical_settings, self._historical_rng)
 
     def reset(
         self,
@@ -222,6 +273,11 @@ class PokerLearnerEnv(gym.Env):
         effective_seed = seed
         if effective_seed is None and self._initial_seed is not None:
             effective_seed = derive_seed("worker-tournament", self._initial_seed, self._episode_number)
+        # Stały fotel ucznia i ruchomy button zmieniają pozycję względną.
+        # Licznik jest odtwarzany z checkpointu, więc rotacja biegnie dalej.
+        seats = self.poker_env.possible_agents
+        learner_seat = seats.index(self.learner)
+        starting_button = (learner_seat + self._worker_index + self._episode_number) % len(seats)
         self._episode_number += 1
 
         super().reset(seed=effective_seed)
@@ -231,8 +287,11 @@ class PokerLearnerEnv(gym.Env):
             # korzysta z niezależnej entropii w każdym procesie środowiska.
             self._rng = np.random.default_rng(derive_seed("worker-opponents", effective_seed))
 
-        self.poker_env.reset(seed=effective_seed, options=options)
+        poker_options = {**(options or {}), "starting_button": starting_button}
+        self.poker_env.reset(seed=effective_seed, options=poker_options)
         self.total_table_actions = 0
+        self.learner_decisions = 0
+        self._pending_opening_reward = 0.0
         self.opponent_styles = {
             agent: str(
                 self._rng.choice(
@@ -244,6 +303,12 @@ class PokerLearnerEnv(gym.Env):
             if agent != self.learner
         }
 
+        if "historical_self" in self.opponent_styles.values():
+            if effective_seed is None:
+                self._historical_seed = self._historical_rng.seed()
+            else:
+                self._historical_seed = derive_seed("historical-policy", effective_seed, self.algo_name)
+                self._historical_rng.manual_seed(self._historical_seed)
         self.historical_opponents.clear()
         for agent, style in self.opponent_styles.items():
             if style == "historical_self":
@@ -255,9 +320,11 @@ class PokerLearnerEnv(gym.Env):
         # Button może sprawić, że pierwszy ruch turnieju należy do bota.
         # Te ruchy nie są osobnymi próbkami DQN, dlatego rozgrywamy je przed
         # zwróceniem pierwszej obserwacji kolektorowi.
-        _, opening_actions = self._play_opponents_until_learner()
+        opening_reward, opening_actions = self._play_opponents_until_learner()
+        self._pending_opening_reward = opening_reward
         return self._learner_observation(), self._info(
-            table_actions_this_step=opening_actions
+            table_actions_this_step=opening_actions,
+            opening_reward=opening_reward,
         )
 
     def step(
@@ -284,17 +351,26 @@ class PokerLearnerEnv(gym.Env):
 
         reward = self._step_underlying(action)
         opponent_reward, opponent_actions = self._play_opponents_until_learner()
-        reward += opponent_reward
+        # Gymnasium reset() nie zwraca nagrody przejścia. Zaliczenie wypłaty
+        # przy pierwszym wykonanym ruchu domyka bilans bez tworzenia dodatkowej próbki.
+        opening_reward = self._pending_opening_reward
+        self._pending_opening_reward = 0.0
+        reward += opponent_reward + opening_reward
         table_actions_this_step = 1 + opponent_actions
 
+        self.learner_decisions += 1
         terminated = bool(self.poker_env.terminations.get(self.learner, False))
         truncated = bool(self.poker_env.truncations.get(self.learner, False))
+        decision_limit = not terminated and not truncated and self._decision_limit_reached()
+        info = self._info(table_actions_this_step=table_actions_this_step, opening_reward=opening_reward)
+        if decision_limit:
+            info["stop_reason"] = "learner_decision_limit"
         return (
             self._learner_observation(),
             float(reward),
             terminated,
-            truncated,
-            self._info(table_actions_this_step=table_actions_this_step),
+            truncated or decision_limit,
+            info,
         )
 
     def _play_opponents_until_learner(self) -> tuple[float, int]:
@@ -368,10 +444,14 @@ class PokerLearnerEnv(gym.Env):
 
         raise RuntimeError(f"Nieobsługiwana osobowość przeciwnika: {style!r}")
 
+    def _decision_limit_reached(self) -> bool:
+        return self.max_learner_decisions is not None and self.learner_decisions >= self.max_learner_decisions
+
     def _learner_finished(self) -> bool:
         return bool(
             self.poker_env.terminations.get(self.learner, False)
             or self.poker_env.truncations.get(self.learner, False)
+            or self._decision_limit_reached()
         )
 
     def _learner_observation(self) -> dict[str, np.ndarray]:
@@ -381,10 +461,11 @@ class PokerLearnerEnv(gym.Env):
             "mask": raw["action_mask"].astype(np.int8, copy=False),
         }
 
-    def _info(self, *, table_actions_this_step: int) -> dict:
-        """Dołącz liczniki pozwalające odróżnić decyzje od ruchów stołu."""
+    def _info(self, *, table_actions_this_step: int, opening_reward: float) -> dict:
+        """Zwróć liczniki i wypłatę z resetu wykazaną przy pierwszym ruchu."""
         return {
             "learner_id": self.learner,
+            "opening_reward": opening_reward,
             "table_actions_this_step": table_actions_this_step,
             "total_table_actions": self.total_table_actions,
             "completed_hands": self.poker_env.completed_hands,
@@ -394,5 +475,16 @@ class PokerLearnerEnv(gym.Env):
         self.poker_env.close()
 
 
-def make_learner_env(initial_seed: int | None = None, algo_name: str = "ppo") -> PokerLearnerEnv:
-    return PokerLearnerEnv(initial_seed=initial_seed, algo_name=algo_name)
+def make_learner_env(
+    initial_seed: int | None = None,
+    algo_name: str = "ppo",
+    *,
+    worker_index: int = 0,
+    max_learner_decisions: int | None = None,
+) -> PokerLearnerEnv:
+    return PokerLearnerEnv(
+        initial_seed=initial_seed,
+        algo_name=algo_name,
+        worker_index=worker_index,
+        max_learner_decisions=max_learner_decisions,
+    )

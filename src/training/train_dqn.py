@@ -1,7 +1,5 @@
 import argparse
-import os
 import re
-from contextlib import contextmanager
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -18,10 +16,11 @@ from tianshou.utils import TensorboardLogger
 from tianshou.utils.torch_utils import policy_within_training_step
 
 import config
+from checkpoints import extract_policy_state
 from training.learner_environment import make_learner_env
 from evaluation.evaluator_dqn import DQNEvaluator
 from models import MaskedActor
-from paths import DQN_CHECKPOINT_DIR, dqn_run_dir, tensorboard_run_dir
+from paths import dqn_run_dir, tensorboard_run_dir
 from seeding import derive_seed
 
 
@@ -63,7 +62,20 @@ class DQNPokerTrainer(BasePokerTrainer):
         self.run_name = run_name
         self.epsilon_tau = epsilon_tau
 
+    def _publish_historical_model(self, model: torch.nn.Module) -> None:
+        # Workerzy potrzebują tylko sieci Q. Kopia na CPU pozostaje stała,
+        # nawet gdy optymalizator dalej aktualizuje sieć ucznia.
+        weights = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+        self.train_envs.set_env_attr("new_historical_model_weights", weights)
+        self.test_envs.set_env_attr("new_historical_model_weights", weights)
+
     def setup_and_train(self):
+        if self.training_phase not in (1, 2):
+            raise ValueError(f"Nieobsługiwana faza DQN: {self.training_phase}")
+        if self.training_phase == 2 and self.resume_path is None and self.baseline_model_path is None:
+            raise ValueError("Nowa faza 2 DQN wymaga --base-model z fazy 1.")
+
+        transfer_step = None
         # Konfiguracja Ucznia
         net_learner = MaskedActor(state_shape=self.observation_size, action_shape=config.ACTION_SPACE).to(self.device)
 
@@ -94,14 +106,13 @@ class DQNPokerTrainer(BasePokerTrainer):
                     )
                 policy_learner.load_state_dict(resume_payload)
 
-        if self.training_phase in ["SELF", "ADVANCED"]:
-            try:
-                #TODO: trzeba zrobić jakiś lepszy system wczytywania modelu do ucznia
-                policy_learner.load_state_dict(torch.load(self.checkpoint_dir / 'final.pth', map_location=self.device, weights_only=True))
-                print("Wczytano wagi ucznia z poprzedniej fazy!")
-            except FileNotFoundError:
-                print("Brak końcowego modelu DQN dla ucznia, start od zera.")
-        
+        if self.training_phase == 2 and resume_payload is None:
+            # DQN tworzy sieć docelową z polityki przekazanej do konstruktora.
+            # Wczytaj bazę wcześniej, żeby obie sieci zaczęły od wag z fazy 1.
+            base_state = torch.load(self.baseline_model_path, map_location=self.device, weights_only=True)
+            transfer_step = base_state.get("completed_env_steps")
+            policy_learner.load_state_dict(extract_policy_state(base_state), strict=True)
+
         dqn_learner = DQN(
             policy=policy_learner,
             optim=AdamOptimizerFactory(lr=config.DQN_LEARNING_RATE),
@@ -126,35 +137,37 @@ class DQNPokerTrainer(BasePokerTrainer):
                 dqn_learner.load_state_dict(resume_payload["algorithm_state"])
                 dqn_learner._iter = resume_payload["algorithm_iteration"]
                 self.starting_step = int(resume_payload["completed_env_steps"])
-                self.best_validation_score = float(
-                    resume_payload.get("best_validation_score", float("-inf"))
-                )
                 saved_tau = int(resume_payload.get("epsilon_tau", config.DQN_PHASE1_EPS_TAU))
                 if saved_tau != self.epsilon_tau:
                     raise ValueError(f"Checkpoint korzystał z innego tau: {saved_tau:,}, obecnie {self.epsilon_tau:,}.")
             else:
                 self.starting_step = int(self.requested_start_step)
 
-            # Następna ewaluacja przypada na pierwszy pełny próg po kroku, z
-            # którego kontynuujemy; nie powtarzamy raportu dla starego modelu.
-            interval = self.evaluation_interval_steps
-            self.next_evaluation_step = (
-                self.starting_step // interval + 1
-            ) * interval
             print(
                 f"Wznowiono DQN od kroku {self.starting_step:,} z "
                 f"'{self.resume_path}'."
             )
 
-        # Przeciwnicy są teraz częścią DQNLearnerEnv. Replay buffer widzi tylko
-        # decyzje player_0, więc nie potrzebujemy MultiAgentOffPolicyAlgorithm
-        # ani sztucznych algorytmów reprezentujących boty.
-        if self.training_phase != 1:
-            raise NotImplementedError(f"Nieobsługiwana faza DQN: {self.training_phase}")
+        full_resume = resume_payload is not None and "algorithm_state" in resume_payload
+        self.prepare_phase2_baseline(policy_learner, resume_payload)
+        if self.training_phase == 2:
+            # Kolektor resetuje środowiska już przy rozgrzewce. Każdy worker
+            # musi mieć przeciwników, zanim rozpocznie pierwszy turniej.
+            if full_resume:
+                self.restore_historical_pools(resume_payload)
+            else:
+                self._publish_historical_model(net_learner)
+                if resume_payload is not None:
+                    print("Wznowienie z samych wag DQN: nowa pula z jedną kopią ucznia.")
 
-
-        if resume_payload is not None and "algorithm_state" in resume_payload:
+        if full_resume:
             self.restore_tournament_seed_states(resume_payload)
+            self.restore_best_checkpoint(resume_payload)
+
+        self.initialize_evaluation_schedule(resume_payload)
+        self.initialize_historical_schedule(config.DQN_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
+        self.restore_decision_budget(resume_payload)
+        self.record_training_session(resume_payload, transfer_step=transfer_step)
 
         # Kolektory
         buffer = VectorReplayBuffer(config.DQN_BUFFER_SIZE, len(self.train_envs))
@@ -180,7 +193,10 @@ class DQNPokerTrainer(BasePokerTrainer):
         # losuje wtedy w 100%, ale wyłącznie spośród legalnych ruchów.
         dqn_learner.policy.set_eps_training(1.0)
         with policy_within_training_step(dqn_learner.policy):
-            train_collector.collect(n_step=config.DQN_BUFFER_WARMUP, random=False, reset_before_collect=True)
+            warmup_stats = train_collector.collect(
+                n_step=config.DQN_BUFFER_WARMUP, random=False, reset_before_collect=True,
+            )
+        self.record_warmup(warmup_stats)
 
         # Każdy nazwany eksperyment ma osobny katalog zdarzeń. TensorBoard
         # zapisuje loss i statystyki Tianshou, a poniżej dokładamy epsilon,
@@ -194,15 +210,12 @@ class DQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
-        historical_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
-        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
-
         checkpoint_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
         next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
 
         # Funkcje trenujące z logiką DQN
         def train_fn(epoch, env_step):
-            nonlocal next_checkpoint_step, next_historical_step
+            nonlocal next_checkpoint_step
             global_step = self.starting_step + env_step
             eps = phase_one_epsilon(global_step, self.epsilon_tau)
             dqn_learner.policy.set_eps_training(eps)
@@ -218,38 +231,9 @@ class DQNPokerTrainer(BasePokerTrainer):
             # serii aktualizacji zatrzyma proces, zanim NaN uszkodzi kolejne
             # checkpointy albo cały replay buffer.
             ensure_finite_model(net_learner, global_step)
+            self.refresh_historical_pool(global_step, net_learner)
 
-            # Stan do wznowienia zapisujemy przed czasochłonną ewaluacją. Jeśli
-            # komputer zostanie wyłączony w jej trakcie, nie tracimy ostatnich
-            # pełnego interwału decyzji treningowych.
-            evaluation_due = global_step >= self.next_evaluation_step
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
-
-            self.run_periodic_evaluation(
-                env_step=global_step,
-                learner_policy=dqn_learner.policy,
-            )
-
-            # Po udanej ewaluacji zapisujemy stan ponownie, aby zawierał także
-            # nowy najlepszy wynik. Pierwszy zapis powyżej pozostaje awaryjną
-            # kopią na wypadek przerwania samej ewaluacji.
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
+            self.run_checkpointed_validation(dqn_learner, global_step, epsilon_tau=self.epsilon_tau, epsilon=eps)
 
             # Pełny, nienadpisywany stan co 10 epok pozwala wybrać konkretny
             # punkt startowy kolejnej fazy. Zapis następuje po ewaluacji, więc
@@ -292,7 +276,7 @@ class DQNPokerTrainer(BasePokerTrainer):
 
         # Pomiar przed treningiem daje uczciwy punkt odniesienia dla wszystkich
         # późniejszych checkpointów tej samej, losowo zainicjalizowanej sieci.
-        if self.starting_step == 0:
+        if self.starting_step == 0 and not (resume_payload and "algorithm_state" in resume_payload):
             self.run_initial_evaluation(learner_policy=dqn_learner.policy)
         else:
             # Pliki pod stałymi nazwami (`final.pth`, `best.pth`) zostaną pod
@@ -305,10 +289,22 @@ class DQNPokerTrainer(BasePokerTrainer):
             params=trainer_params,
         )
         try:
+            self.run_checkpointed_validation(
+                dqn_learner, self.starting_step, epsilon_tau=self.epsilon_tau,
+                epsilon=phase_one_epsilon(self.starting_step, self.epsilon_tau),
+            )
             result = runtime_trainer.run()
+            final_step = self.starting_step + result.train_step
+            ensure_finite_model(net_learner, final_step)
+            self.refresh_historical_pool(final_step, net_learner)
+            self.run_checkpointed_validation(
+                dqn_learner, final_step, epsilon_tau=self.epsilon_tau,
+                epsilon=phase_one_epsilon(final_step, self.epsilon_tau),
+            )
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(net_learner, interrupted_step)
+            self.refresh_historical_pool(interrupted_step, net_learner)
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(dqn_learner.policy.state_dict(), interrupted_path)
             torch.save(
@@ -335,19 +331,6 @@ class DQNPokerTrainer(BasePokerTrainer):
             print(f"[ZAPIS] Stan do wznowienia: {self.checkpoint_dir / 'training_state_latest.pth'}")
             return
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
-        # Callback treningowy działa przed kolekcją, dlatego ostatni próg
-        # planowanej liczby decyzji obsługujemy jawnie po zwróceniu statystyk.
-        # Zapewnia to checkpoint i walidację również na końcu fazy.
-        final_step = self.starting_step + result.train_step
-        ensure_finite_model(net_learner, final_step)
-        self.run_periodic_evaluation(
-            env_step=final_step,
-            learner_policy=dqn_learner.policy,
-        )
-        self.run_final_evaluation(
-            learner_policy=dqn_learner.policy,
-            env_step=final_step,
-        )
         
         eps = phase_one_epsilon(final_step, self.epsilon_tau)
             
@@ -359,16 +342,25 @@ class DQNPokerTrainer(BasePokerTrainer):
             epsilon_tau=self.epsilon_tau,
             epsilon=eps,
         )
+        self.run_final_evaluation(
+            learner_policy=dqn_learner.policy,
+            env_step=final_step,
+        )
         writer.flush()
         writer.close()
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Trening pierwszej fazy DQN")
+    parser = argparse.ArgumentParser(description="Trening DQN w fazie wybranej w config.TRAINING_PHASE")
     parser.add_argument(
         "--resume",
         type=Path,
         help="Stan treningu albo starszy plik wag .pth, od którego kontynuować.",
+    )
+    parser.add_argument(
+        "--base-model",
+        type=Path,
+        help="Checkpoint DQN z fazy 1, używany jako baza self-play i stały rywal.",
     )
     parser.add_argument(
         "--run-name",
@@ -397,15 +389,15 @@ def parse_args() -> argparse.Namespace:
         dest="actions",
         type=int,
         default=config.DQN_MAX_EPOCHS * config.DQN_STEPS_PER_EPOCH,
-        help="Liczba nowych decyzji DQN (domyślnie 250 000).",
+        help="Liczba nowych decyzji DQN (domyślnie %(default)s).",
     )
     parser.add_argument(
-        "--epsilon-tau", # <--- ZMIENIONE
+        "--epsilon-tau",
         type=int,
         default=config.DQN_PHASE1_EPS_TAU,
         help=(
             "Stała czasowa tau dla wykładniczego zaniku epsilona "
-            "(domyślnie 50 000)."
+            "(domyślnie %(default)s)."
         ),
     )
     parser.add_argument(
@@ -415,6 +407,10 @@ def parse_args() -> argparse.Namespace:
         help="Odstęp pomiędzy pełnymi walidacjami, liczony w decyzjach DQN.",
     )
     args = parser.parse_args()
+    if config.TRAINING_PHASE == 2 and args.resume is None and args.base_model is None:
+        parser.error("Nowa faza 2 DQN wymaga --base-model z fazy 1.")
+    if config.TRAINING_PHASE == 1 and args.base_model is not None:
+        parser.error("--base-model jest przeznaczony dla fazy 2 DQN.")
     if args.actions <= 0 or args.actions % config.DQN_STEPS_PER_EPOCH != 0:
         parser.error(
             f"--decisions musi być dodatnią wielokrotnością "
@@ -442,15 +438,21 @@ if __name__ == "__main__":
     torch.manual_seed(args.seed)
     checkpoint_dir = dqn_run_dir(args.run_name)
     train_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="dqn")
+        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "train", worker_index), algo_name="dqn", worker_index=worker_index)
         for worker_index in range(config.DQN_NUM_TRAIN_ENVS)
     ]
     test_env_factories = [
-        partial(make_learner_env, derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index), algo_name="dqn")
+        partial(
+            make_learner_env,
+            derive_seed("worker", args.seed, config.TRAINING_PHASE, "collector_test", worker_index),
+            algo_name="dqn",
+            worker_index=worker_index,
+            max_learner_decisions=config.EVAL_SMOKE_MAX_LEARNER_DECISIONS,
+        )
         for worker_index in range(config.DQN_NUM_TEST_ENVS)
     ]
     print(
-        "Konfiguracja fazy 1: "
+        f"Konfiguracja fazy {config.TRAINING_PHASE}: "
         f"run '{args.run_name}', seed {args.seed}, "
         f"{args.actions:,} decyzji DQN, "
         f"warm-up {config.DQN_BUFFER_WARMUP:,}, "
@@ -475,6 +477,7 @@ if __name__ == "__main__":
             train_env_factories=train_env_factories,
             test_env_factories=test_env_factories,
             resume_path=args.resume,
+            baseline_model_path=args.base_model,
             start_step=args.start_step,
             run_name=args.run_name,
             epsilon_tau=args.epsilon_tau,
