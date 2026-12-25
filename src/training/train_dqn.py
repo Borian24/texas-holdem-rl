@@ -170,6 +170,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             self.restore_tournament_seed_states(resume_payload)
             self.restore_best_checkpoint(resume_payload)
 
+        self.initialize_historical_schedule(config.DQN_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
 
@@ -214,17 +215,8 @@ class DQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
-        historical_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
-        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
-
         checkpoint_interval = config.DQN_FULL_STATE_INTERVAL_DECISIONS
         next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
-
-        def refresh_historical_pool(global_step: int) -> None:
-            nonlocal next_historical_step
-            if self.training_phase == 2 and global_step >= next_historical_step:
-                self._publish_historical_model(net_learner)
-                next_historical_step = (global_step // historical_interval + 1) * historical_interval
 
         # Funkcje trenujące z logiką DQN
         def train_fn(epoch, env_step):
@@ -244,7 +236,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             # serii aktualizacji zatrzyma proces, zanim NaN uszkodzi kolejne
             # checkpointy albo cały replay buffer.
             ensure_finite_model(net_learner, global_step)
-            refresh_historical_pool(global_step)
+            self.refresh_historical_pool(global_step, net_learner)
 
             # Stan do wznowienia zapisujemy przed czasochłonną ewaluacją. Jeśli
             # komputer zostanie wyłączony w jej trakcie, nie tracimy ostatnich
@@ -336,6 +328,7 @@ class DQNPokerTrainer(BasePokerTrainer):
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(net_learner, interrupted_step)
+            self.refresh_historical_pool(interrupted_step, net_learner)
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(dqn_learner.policy.state_dict(), interrupted_path)
             torch.save(
@@ -367,7 +360,7 @@ class DQNPokerTrainer(BasePokerTrainer):
         # Zapewnia to checkpoint i walidację również na końcu fazy.
         final_step = self.starting_step + result.train_step
         ensure_finite_model(net_learner, final_step)
-        refresh_historical_pool(final_step)
+        self.refresh_historical_pool(final_step, net_learner)
         self.run_periodic_evaluation(
             env_step=final_step,
             learner_policy=dqn_learner.policy,

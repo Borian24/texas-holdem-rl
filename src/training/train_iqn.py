@@ -168,6 +168,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         self.prepare_phase2_baseline(policy_learner, resume_payload)
 
+        self.initialize_historical_schedule(config.IQN_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
 
@@ -203,15 +204,12 @@ class IQNPokerTrainer(BasePokerTrainer):
             update_interval=1_000,
         )
 
-        historical_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
-        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
-
         checkpoint_interval = config.IQN_FULL_STATE_INTERVAL_DECISIONS
         next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
         
 
         def train_fn(epoch, env_step):
-            nonlocal next_checkpoint_step, next_historical_step
+            nonlocal next_checkpoint_step
             global_step = self.starting_step + env_step
             evaluation_due = global_step >= self.next_evaluation_step
             eps = get_current_epsilon(global_step, self.epsilon_tau)
@@ -222,13 +220,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
             ensure_finite_model(net_learner, global_step)
 
-            if self.training_phase == 2:
-                # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step >= next_historical_step:
-                    model_weights = extract_model_weights(algorithm.policy.state_dict())
-                    self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
-                    self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
-                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
+            self.refresh_historical_pool(global_step, net_learner)
 
             if evaluation_due:
                 self.save_training_checkpoint(
@@ -300,6 +292,7 @@ class IQNPokerTrainer(BasePokerTrainer):
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(net_learner, interrupted_step)
+            self.refresh_historical_pool(interrupted_step, net_learner)
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(algorithm.policy.state_dict(), interrupted_path)
             torch.save(algorithm.policy.state_dict(), self.checkpoint_dir / "latest.pth")
@@ -322,6 +315,7 @@ class IQNPokerTrainer(BasePokerTrainer):
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
         final_step = self.starting_step + result.train_step
         ensure_finite_model(net_learner, final_step)
+        self.refresh_historical_pool(final_step, net_learner)
         self.run_periodic_evaluation(env_step=final_step, learner_policy=algorithm.policy)
         self.run_final_evaluation(learner_policy=algorithm.policy, env_step=final_step)
         

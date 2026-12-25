@@ -401,6 +401,10 @@ class BasePokerTrainer:
         kwargs["run_seed"] = self.run_seed
 
         if self.training_phase == 2:
+            kwargs["historical_schedule"] = {
+                "interval": self.historical_interval_steps,
+                "next_step": self.next_historical_step,
+            }
             kwargs["baseline_sha256"] = self.baseline_sha256
             kwargs["historical_inference"] = {
                 "train": self.train_envs.get_env_attr("historical_inference_metadata"),
@@ -449,6 +453,35 @@ class BasePokerTrainer:
         for name, envs in groups:
             for worker_id, state in enumerate(saved[name]):
                 envs.set_env_attr("next_episode_number", state["next_episode_number"], id=worker_id)
+
+    def initialize_historical_schedule(self, interval: int, resume_payload: dict | None) -> None:
+        """Ustal pierwszy próg aktualizacji puli po starcie lub wznowieniu."""
+        if self.training_phase != 2:
+            return
+        if type(interval) is not int or interval <= 0:
+            raise ValueError("Interwał aktualizacji puli historycznej musi być dodatnią liczbą całkowitą.")
+        next_step = (self.starting_step // interval + 1) * interval
+        if resume_payload is not None and "historical_schedule" in resume_payload:
+            saved = resume_payload["historical_schedule"]
+            expected = {"interval": interval, "next_step": next_step}
+            if saved != expected:
+                raise ValueError("Niezgodny harmonogram aktualizacji puli historycznej w checkpoincie.")
+        self.historical_interval_steps = interval
+        self.next_historical_step = next_step
+
+    def refresh_historical_pool(self, global_step: int, model: torch.nn.Module) -> None:
+        """Dodaj aktualną sieć po osiągnięciu progu, również przy końcu treningu."""
+        if self.training_phase != 2 or global_step < self.next_historical_step:
+            return
+
+        # Gdy jedna kolekcja przekroczy kilka progów, dysponujemy tylko bieżącą
+        # wersją sieci. Publikujemy ją raz, po czym przechodzimy do kolejnego progu.
+        weights = {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+        update = (global_step, weights)
+        self.train_envs.set_env_attr("historical_model_update", update)
+        self.test_envs.set_env_attr("historical_model_update", update)
+        interval = self.historical_interval_steps
+        self.next_historical_step = (global_step // interval + 1) * interval
 
     def restore_historical_pools(self, payload):
         pools = payload.get("historical_pools")

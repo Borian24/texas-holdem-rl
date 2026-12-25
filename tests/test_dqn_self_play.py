@@ -90,6 +90,7 @@ class DQNSelfPlayTests(unittest.TestCase):
             initial = train("phase2", interrupt=True, baseline_model_path=source)
             state = torch.load(initial, weights_only=True)
             self.assertEqual(state["completed_env_steps"], 8)
+            self.assertEqual(state["historical_schedule"], {"interval": 8, "next_step": 16})
             session = state["training_session"]
             self.assertEqual(session["effective_training"]["new_decisions"], 8)
             self.assertEqual(session["configuration"]["DQN_BUFFER_WARMUP"], 7)
@@ -114,8 +115,12 @@ class DQNSelfPlayTests(unittest.TestCase):
             )
             for group in ("train", "test"):
                 members = torch.load(BytesIO(pools[group][0]), weights_only=True)["members"]
-                self.assertEqual([model_id for model_id, _ in members], [0])
+                self.assertEqual([model_id for model_id, _ in members], [0, 1])
                 torch.testing.assert_close(members[0][1], policy.model.state_dict())
+                torch.testing.assert_close(members[1][1], {
+                    name.removeprefix("model."): tensor for name, tensor in final_weights.items()
+                    if name.startswith("model.")
+                })
 
             # Pełne wznowienie nie potrzebuje oryginalnego pliku fazy 1,
             # jeśli razem ze stanem zachowaliśmy zamrożony baseline.
@@ -137,6 +142,7 @@ class DQNSelfPlayTests(unittest.TestCase):
                 resumed = train("resumed", resume_path=initial)
             resumed_state = torch.load(resumed, weights_only=True)
             self.assertEqual(resumed_state["completed_env_steps"], 16)
+            self.assertEqual(resumed_state["historical_schedule"], {"interval": 8, "next_step": 24})
             self.assertEqual(resumed_state["validation_rotation_scheme"], "shared_seed")
             resumed_session = resumed_state["training_session"]
             self.assertEqual(resumed_session["run_id"], session["run_id"])
@@ -163,5 +169,5 @@ class DQNSelfPlayTests(unittest.TestCase):
             )
             for group in ("train", "test"):
                 members = torch.load(BytesIO(resumed_pools[group][0]), weights_only=True)["members"]
-                self.assertEqual([model_id for model_id, _ in members], [0, 1])
+                self.assertEqual([model_id for model_id, _ in members], [0, 1, 2])
                 torch.testing.assert_close(members[0][1], policy.model.state_dict())

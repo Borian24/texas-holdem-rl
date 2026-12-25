@@ -194,6 +194,7 @@ class PPOPokerTrainer(BasePokerTrainer):
 
         self.prepare_phase2_baseline(policy_learner, resume_payload)
 
+        self.initialize_historical_schedule(config.PPO_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
 
@@ -221,14 +222,11 @@ class PPOPokerTrainer(BasePokerTrainer):
             update_interval=1,
         )
 
-        historical_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
-        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
-
         checkpoint_interval = config.PPO_FULL_STATE_INTERVAL_DECISIONS
         next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
 
         def train_fn(epoch, env_step):
-            nonlocal next_historical_step, next_checkpoint_step
+            nonlocal next_checkpoint_step
             global_step = self.starting_step + env_step
             writer.add_scalar(
                 "training/replay_buffer_size",
@@ -241,13 +239,7 @@ class PPOPokerTrainer(BasePokerTrainer):
 
             evaluation_due = global_step >= self.next_evaluation_step
 
-            # --- Aktualizacja przeciwników w Fazie 2 ---
-            if self.training_phase == 2:
-                if global_step >= next_historical_step:
-                    actor_weights = extract_actor_weights(ppo_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                    next_historical_step = (global_step // historical_interval + 1) * historical_interval
+            self.refresh_historical_pool(global_step, actor_learner)
 
             if evaluation_due:
                 self.save_training_checkpoint(
@@ -310,6 +302,7 @@ class PPOPokerTrainer(BasePokerTrainer):
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(actor_learner, interrupted_step)
+            self.refresh_historical_pool(interrupted_step, actor_learner)
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(ppo_learner.policy.state_dict(), interrupted_path)
             torch.save(
@@ -334,6 +327,7 @@ class PPOPokerTrainer(BasePokerTrainer):
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
         final_step = self.starting_step + result.train_step
         ensure_finite_model(actor_learner, final_step)
+        self.refresh_historical_pool(final_step, actor_learner)
         self.run_periodic_evaluation(
             env_step=final_step,
             learner_policy=ppo_learner.policy,

@@ -166,6 +166,7 @@ class SACPokerTrainer(BasePokerTrainer):
 
         self.prepare_phase2_baseline(policy_learner, resume_payload)
 
+        self.initialize_historical_schedule(config.SAC_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
 
@@ -196,14 +197,11 @@ class SACPokerTrainer(BasePokerTrainer):
         self.tensorboard_writer = writer
         logger = TensorboardLogger(writer, training_interval=1_000, update_interval=1_000)
 
-        historical_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
-        next_historical_step = (self.starting_step // historical_interval + 1) * historical_interval
-
         checkpoint_interval = config.SAC_FULL_STATE_INTERVAL_DECISIONS
         next_checkpoint_step = (self.starting_step // checkpoint_interval + 1) * checkpoint_interval
 
         def train_fn(epoch, env_step):
-            nonlocal next_checkpoint_step, next_historical_step
+            nonlocal next_checkpoint_step
             global_step = self.starting_step + env_step
             writer.add_scalar("training/replay_buffer_size", len(buffer), global_step=global_step)
 
@@ -213,13 +211,7 @@ class SACPokerTrainer(BasePokerTrainer):
 
             evaluation_due = global_step >= self.next_evaluation_step
 
-            if self.training_phase == 2: 
-                # Co pełny zapis stanu dodajemy model do "Historical Self"
-                if global_step >= next_historical_step:
-                    actor_weights = extract_actor_weights(sac_learner.policy.state_dict())
-                    self.train_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                    self.test_envs.set_env_attr("new_historical_model_weights", actor_weights)
-                    next_historical_step = (global_step // checkpoint_interval + 1) * checkpoint_interval
+            self.refresh_historical_pool(global_step, actor)
 
             if evaluation_due:
                 self.save_training_checkpoint(
@@ -287,6 +279,7 @@ class SACPokerTrainer(BasePokerTrainer):
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(actor, interrupted_step)
+            self.refresh_historical_pool(interrupted_step, actor)
             interrupted_path = self.checkpoint_dir / "interrupted.pth"
             torch.save(sac_learner.policy.state_dict(), interrupted_path)
             torch.save(sac_learner.policy.state_dict(), self.checkpoint_dir / "latest.pth")
@@ -305,6 +298,7 @@ class SACPokerTrainer(BasePokerTrainer):
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
         final_step = self.starting_step + result.train_step
         ensure_finite_model(actor, final_step)
+        self.refresh_historical_pool(final_step, actor)
         self.run_periodic_evaluation(env_step=final_step, learner_policy=sac_learner.policy)
         self.run_final_evaluation(learner_policy=sac_learner.policy, env_step=final_step)
         self.save_training_checkpoint(

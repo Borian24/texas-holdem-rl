@@ -108,6 +108,7 @@ class PokerLearnerEnv(gym.Env):
 
         self.historical_models: list[tuple[int, nn.Module]] = []
         self.next_historical_model_id = 0
+        self._last_historical_update_step = None
         self._historical_settings = historical_inference_settings(algo_name)
         self._historical_rng = torch.Generator(device="cpu")
         self._historical_seed = self._historical_rng.seed()
@@ -173,6 +174,23 @@ class PokerLearnerEnv(gym.Env):
 
 
     @property
+    def historical_model_update(self) -> int | None:
+        return self._last_historical_update_step
+
+    @historical_model_update.setter
+    def historical_model_update(self, update: tuple[int, dict]) -> None:
+        step, weights = update
+        # Ponowiona publikacja po przerwaniu może trafić do workera, który
+        # już otrzymał model. Nie dodajemy kolejnej kopii ani nie losujemy
+        # ponownie modelu do usunięcia z pełnej puli.
+        if self._last_historical_update_step == step:
+            return
+        if self._last_historical_update_step is not None and step < self._last_historical_update_step:
+            raise ValueError("Próba cofnięcia aktualizacji puli historycznej.")
+        self.new_historical_model_weights = weights
+        self._last_historical_update_step = step
+
+    @property
     def historical_inference_metadata(self) -> dict:
         return {
             **self._historical_settings,
@@ -190,6 +208,7 @@ class PokerLearnerEnv(gym.Env):
         state = {
             "members": members,
             "next_id": self.next_historical_model_id,
+            "last_update_step": self._last_historical_update_step,
             "inference": self.historical_inference_metadata,
             "inference_rng": self._historical_rng.get_state(),
         }
@@ -223,6 +242,7 @@ class PokerLearnerEnv(gym.Env):
         self._historical_settings = settings
         self.historical_models = restored
         self.next_historical_model_id = next_id
+        self._last_historical_update_step = state.get("last_update_step")
 
     def _get_nn_action(self, model: nn.Module, obs: np.ndarray, mask: np.ndarray) -> int:
         with torch.inference_mode():

@@ -161,6 +161,94 @@ class Phase2BaselineTests(unittest.TestCase):
                     self.assertEqual(history["next_id"], 1)
                     torch.testing.assert_close(history["members"][0][1], expected)
 
+    def test_all_trainers_publish_last_due_model_at_finish_or_interrupt(self):
+        # Symulujemy granice kolekcji bez długiego uczenia. Trenerzy wykonują
+        # rzeczywiste przygotowanie sieci, publikację i zapis checkpointów.
+        for module, trainer_class, algo, evaluator, base_argument, runtime_class in (
+            (train_dqn, train_dqn.DQNPokerTrainer, "DQN", train_dqn.DQNEvaluator, "baseline_model_path", "OffPolicyTrainer"),
+            (train_ppo, train_ppo.PPOPokerTrainer, "PPO", train_ppo.PPOEvaluator, "base_model_path", "OnPolicyTrainer"),
+            (train_iqn, train_iqn.IQNPokerTrainer, "IQN", train_iqn.IQNEvaluator, "base_model_path", "OffPolicyTrainer"),
+            (train_sac, train_sac.SACPokerTrainer, "DiscreteSAC", train_sac.SACEvaluator, "base_model_path", "OffPolicyTrainer"),
+        ):
+            with self.subTest(algo=algo), torch.random.fork_rng(devices=[]), patch.multiple(
+                config, TRAINING_PHASE=2, DQN_FULL_STATE_INTERVAL_DECISIONS=4,
+                PPO_FULL_STATE_INTERVAL_DECISIONS=4, IQN_FULL_STATE_INTERVAL_DECISIONS=4,
+                SAC_FULL_STATE_INTERVAL_DECISIONS=4, DQN_BUFFER_WARMUP=2,
+                IQN_BUFFER_WARMUP=2, SAC_BUFFER_WARMUP=2, DQN_BUFFER_SIZE=64,
+                PPO_BUFFER_SIZE=64, IQN_BUFFER_SIZE=64, SAC_BUFFER_SIZE=64,
+            ), patch("training.base_trainer.SubprocVectorEnv", DummyVectorEnv), patch(
+                "training.base_trainer.ensure_output_directories"
+            ), patch.object(module, "tensorboard_run_dir", side_effect=lambda name, run: self.root / "logs" / name / run):
+                root = self.root / algo
+                _, initial = self.initialize(module, trainer_class, algo, evaluator, 1, root / "phase1")
+                base = root / "phase1" / "best.pth"
+                torch.save(initial.policy.state_dict(), base)
+                for interrupted in (False, True):
+                    label = "interrupted" if interrupted else "finished"
+                    trainer = trainer_class(
+                        algo_name=evaluator.algorithm_name, training_phase=2, evaluator_class=evaluator,
+                        num_train_envs=1, num_test_envs=1, max_epochs=1, steps_per_epoch=8,
+                        checkpoint_dir=root / label, run_name=label,
+                        env_factory=lambda: make_learner_env(123, evaluator.algorithm_name),
+                        **{base_argument: base},
+                    )
+                    trainer.run_seed = 123
+                    self.addCleanup(trainer.train_envs.close)
+                    self.addCleanup(trainer.test_envs.close)
+
+                    def run(runtime):
+                        runtime.params.training_fn(1, 4)
+                        runtime.params.training_fn(1, 4)  # nie dodajemy dwa razy tego samego progu
+                        runtime._env_step = 8
+                        if interrupted:
+                            raise KeyboardInterrupt
+                        return SimpleNamespace(train_step=8, best_reward=0.0)
+
+                    with patch.object(getattr(module, runtime_class), "run", run), \
+                            patch.object(trainer, "run_initial_evaluation"), \
+                            patch.object(trainer, "run_periodic_evaluation"), \
+                            patch.object(trainer, "run_final_evaluation"):
+                        trainer.setup_and_train()
+                    state_name = "training_state_latest.pth" if interrupted else "training_state_final.pth"
+                    state = torch.load(trainer.checkpoint_dir / state_name, weights_only=True)
+                    self.assertEqual(state["historical_schedule"], {"interval": 4, "next_step": 12})
+                    for group in ("train", "test"):
+                        pool, = state["historical_pools"][group]
+                        self.assertEqual([model_id for model_id, _ in pool["members"]], [0, 1, 2])
+                        self.assertEqual(pool["last_update_step"], 8)
+
+    def test_historical_schedule_retries_partial_publication_without_duplicates(self):
+        spec = (train_dqn, train_dqn.DQNPokerTrainer, "DQN", train_dqn.DQNEvaluator)
+        with patch.multiple(config, TRAINING_PHASE=2, DQN_FULL_STATE_INTERVAL_DECISIONS=4):
+            _, initial = self.initialize(*spec, 1, self.root / "phase1")
+            base = self.root / "phase1" / "best.pth"
+            torch.save(initial.policy.state_dict(), base)
+            trainer, learner = self.initialize(*spec, 2, self.root / "phase2", baseline_model_path=base)
+            model = learner.policy.model
+            trainer.refresh_historical_pool(3, model)
+            self.assertEqual(trainer.next_historical_step, 4)
+
+            # Przerwanie pomiędzy publikacjami w grupach train i test.
+            with patch.object(trainer.test_envs, "set_env_attr", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    trainer.refresh_historical_pool(4, model)
+            self.assertEqual(trainer.next_historical_step, 4)
+            trainer.refresh_historical_pool(4, model)
+            trainer.refresh_historical_pool(4, model)
+            self.assertEqual(trainer.next_historical_step, 8)
+            # Jedna kolekcja przekracza dwa progi; istnieje tylko bieżąca sieć.
+            trainer.refresh_historical_pool(13, model)
+            self.assertEqual(trainer.next_historical_step, 16)
+            for envs in (trainer.train_envs, trainer.test_envs):
+                state, = envs.get_env_attr("historical_pool_state")
+                history = torch.load(BytesIO(state), weights_only=True)
+                self.assertEqual([model_id for model_id, _ in history["members"]], [0, 1, 2])
+                self.assertEqual(history["last_update_step"], 13)
+
+            trainer.starting_step = 13
+            with self.assertRaisesRegex(ValueError, "harmonogram"):
+                trainer.initialize_historical_schedule(8, {"historical_schedule": {"interval": 4, "next_step": 16}})
+
     def test_legacy_best_requires_matching_run_and_hash(self):
         trainer = BasePokerTrainer.__new__(BasePokerTrainer)
         source = self.root / "source"
