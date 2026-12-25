@@ -1,6 +1,7 @@
 """Stała baza fazy 2 (#68). Testy zatrzymują inicjalizację przed kolektorem."""
 
 import json
+from io import BytesIO
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -13,7 +14,7 @@ import torch
 import config
 from tianshou.env import DummyVectorEnv
 
-from training import train_ppo, train_iqn, train_sac
+from training import train_dqn, train_ppo, train_iqn, train_sac
 from training.base_trainer import BasePokerTrainer
 from training.learner_environment import make_learner_env
 
@@ -122,6 +123,43 @@ class Phase2BaselineTests(unittest.TestCase):
                 for call in evaluate.call_args_list:
                     self.assertEqual(call.args[0].baseline_model_path, resumed.baseline_model_path)
                     self.assertEqual(call.kwargs["suites"].count("baseline"), 1)
+
+    def test_weights_only_resume_seeds_history_with_learner_for_all_algorithms(self):
+        for module, trainer_class, algo, evaluator, base_argument, network_name in (
+            (train_dqn, train_dqn.DQNPokerTrainer, "DQN", train_dqn.DQNEvaluator, "baseline_model_path", "model"),
+            (train_ppo, train_ppo.PPOPokerTrainer, "PPO", train_ppo.PPOEvaluator, "base_model_path", "actor"),
+            (train_iqn, train_iqn.IQNPokerTrainer, "IQN", train_iqn.IQNEvaluator, "base_model_path", "model"),
+            (train_sac, train_sac.SACPokerTrainer, "DiscreteSAC", train_sac.SACEvaluator, "base_model_path", "actor"),
+        ):
+            with self.subTest(algo=algo), torch.random.fork_rng(devices=[]):
+                root = self.root / algo
+                spec = (module, trainer_class, algo, evaluator)
+                _, initial = self.initialize(*spec, 1, root / "phase1")
+                base = root / "phase1" / "best.pth"
+                torch.save(initial.policy.state_dict(), base)
+                base_weights = torch.load(base, weights_only=True)
+
+                # Udajemy późniejszy checkpoint z fazy 2, różny od bazy.
+                network = getattr(initial.policy, network_name)
+                with torch.no_grad():
+                    next(network.parameters()).add_(1)
+                source = root / "phase1" / "later.pth"
+                torch.save(initial.policy.state_dict(), source)
+                trainer, learner = self.initialize(
+                    *spec, 2, root / "resumed", resume_path=source, start_step=250,
+                    **{base_argument: base},
+                )
+                self.assertEqual(trainer.starting_step, 250)
+                torch.testing.assert_close(learner.policy.state_dict(), initial.policy.state_dict())
+                torch.testing.assert_close(torch.load(trainer.baseline_model_path, weights_only=True), base_weights)
+
+                expected = getattr(learner.policy, network_name).state_dict()
+                for envs in (trainer.train_envs, trainer.test_envs):
+                    state, = envs.get_env_attr("historical_pool_state")
+                    history = torch.load(BytesIO(state), weights_only=True)
+                    self.assertEqual([model_id for model_id, _ in history["members"]], [0])
+                    self.assertEqual(history["next_id"], 1)
+                    torch.testing.assert_close(history["members"][0][1], expected)
 
     def test_legacy_best_requires_matching_run_and_hash(self):
         trainer = BasePokerTrainer.__new__(BasePokerTrainer)

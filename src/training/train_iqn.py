@@ -110,21 +110,11 @@ class IQNPokerTrainer(BasePokerTrainer):
             if not self.base_model_path and not self.resume_path:
                 raise ValueError("Faza 2 wymaga podania --base-model (np. best.pth z Fazy 1).")
             
-            if self.base_model_path and (resume_payload is None or "algorithm_state" not in resume_payload):
+            if resume_payload is None:
                 print(f"Ładowanie modelu bazowego z {self.base_model_path}...")
                 base_state = torch.load(self.base_model_path, map_location=self.device, weights_only=True)
                 transfer_step = base_state.get("completed_env_steps")
-                policy_state = extract_policy_state(base_state)
-
-                if self.resume_path is None:
-                    policy_learner.load_state_dict(policy_state, strict=True)
-
-                # Pierwszy historyczny przeciwnik otrzymuje wagi z pliku bazowego.
-                model_weights = extract_model_weights(policy_state)
-
-                self.train_envs.set_env_attr("new_historical_model_weights", model_weights)
-                self.test_envs.set_env_attr("new_historical_model_weights", model_weights)
-                print("Rozesłano model bazowy do przeciwników w środowiskach.")
+                policy_learner.load_state_dict(extract_policy_state(base_state), strict=True)
 
         algorithm = IQN(
             policy=policy_learner,
@@ -157,16 +147,20 @@ class IQNPokerTrainer(BasePokerTrainer):
             self.next_evaluation_step = (self.starting_step // interval + 1) * interval
             print(f"Wznowiono IQN od kroku {self.starting_step:,} z '{self.resume_path}'.")
 
-        if self.training_phase == 2 and resume_payload is not None:
-            if "algorithm_state" in resume_payload:
+        if self.training_phase == 2:
+            if resume_payload is not None and "algorithm_state" in resume_payload:
                 self.restore_historical_pools(resume_payload)
-            elif self.base_model_path is None:
+            else:
+                # Przy starcie fazy 2 uczeń ma wagi bazy, a przy wznowieniu
+                # z samych wag ma już wagi późniejszego modelu. Pierwszy rywal
+                # zawsze jest kopią aktualnego ucznia, tak jak w DQN, PPO i SAC.
                 weights = extract_model_weights(algorithm.policy.state_dict())
                 self.train_envs.set_env_attr("new_historical_model_weights", weights)
                 self.test_envs.set_env_attr("new_historical_model_weights", weights)
-                print("Wznowienie z samych wag IQN: utworzono nową pulę z jednym modelem ucznia.")
-            else:
-                print("Wznowienie z samych wag IQN: nową pulę zainicjalizowano modelem z --base-model.")
+                if resume_payload is not None:
+                    print("Wznowienie z samych wag IQN: utworzono nową pulę z jednym modelem ucznia.")
+                else:
+                    print("Rozesłano model bazowy do przeciwników w środowiskach.")
 
         if resume_payload is not None and "algorithm_state" in resume_payload:
             self.restore_tournament_seed_states(resume_payload)
