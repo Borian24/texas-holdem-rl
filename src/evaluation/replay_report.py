@@ -37,7 +37,9 @@ def replay_report(report: Path, output_dir: Path | None = None):
     baseline = resolve_weights(report, provenance["baseline"])
     previous = provenance["code"]
     current = runtime_provenance()
-    if previous.get("git_commit") != current["git_commit"] or previous.get("git_dirty") is not False:
+    if (previous.get("git_commit") != current["git_commit"]
+            or previous.get("git_dirty") is not False
+            or current.get("git_dirty") is not False):
         print("Uwaga: porównaj kod z wersją używaną w pierwotnej ewaluacji.", file=sys.stderr)
     if any(previous.get(key) != current[key] for key in ("python", "dependencies", "platform")):
         print("Uwaga: środowisko wykonania różni się od zapisanego w raporcie.", file=sys.stderr)

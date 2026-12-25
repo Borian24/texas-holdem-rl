@@ -1,10 +1,12 @@
 """Raport wskazuje faktycznie ocenione wagi i pozwala powtórzyć test (#90)."""
 
 import json
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
@@ -12,7 +14,8 @@ from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 import config
 from evaluation.evaluator_dqn import DQNEvaluator
 from evaluation.replay_report import replay_report
-from experiment_provenance import file_sha256, resolve_weights
+from experiment_provenance import evaluation_settings, file_sha256, resolve_weights
+from seeding import SEED_SCHEME_VERSION
 from models import MaskedActor
 
 
@@ -22,6 +25,36 @@ class ExperimentProvenanceTests(unittest.TestCase):
         data = json.loads(summary.read_text())
         rows = (folder / data["tournament_trials_file"]).read_text().splitlines()
         return summary, data, [json.loads(row) for row in rows]
+
+    def test_replay_warns_when_current_checkout_has_local_changes(self):
+        previous = {"git_commit": "abc", "git_dirty": False, "python": "3.12",
+                    "dependencies": {}, "platform": "example"}
+        payload = {
+            "algorithm": "dqn", "training_phase": 1, "suites": ["random"],
+            "stage": "manual", "step": 0, "learner_mode": "random",
+            "provenance": {
+                "schema_version": 1, "code": previous,
+                "model": None, "baseline": None, "training_run_id": None,
+                "training_seed": None, "training_session_id": None,
+                "recipe": {
+                    "seed_scheme_version": SEED_SCHEME_VERSION,
+                    "action_sizing_version": config.ACTION_SIZING_VERSION,
+                    "settings": evaluation_settings(), "num_tournaments": 1,
+                    "inference_mode": "greedy", "seed_base": 123,
+                },
+            },
+        }
+        with TemporaryDirectory() as tmp:
+            report = Path(tmp) / "summary.json"
+            report.write_text(json.dumps(payload))
+            evaluator = Mock()
+            for dirty, expected_warning in ((False, False), (True, True), (None, True)):
+                with self.subTest(current_git_dirty=dirty), patch(
+                    "evaluation.replay_report.runtime_provenance", return_value={**previous, "git_dirty": dirty}
+                ), patch.dict("evaluation.replay_report.EVALUATORS", {"dqn": evaluator}), redirect_stderr(StringIO()) as stderr:
+                    replay_report(report)
+                    self.assertEqual("porównaj kod" in stderr.getvalue(), expected_warning)
+            self.assertEqual(evaluator.return_value.evaluate.call_count, 3)
 
     def test_replay_survives_changed_defaults_and_replaced_best_weights(self):
         with TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]):
