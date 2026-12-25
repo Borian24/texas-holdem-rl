@@ -33,6 +33,7 @@ class ExperimentProvenanceTests(unittest.TestCase):
                 num_tournaments=2, model_path=model_path, baseline_model_path=model_path,
                 report_dir=reports, training_run_id="example", training_seed=17,
                 training_session_id="session", model_step=125_000,
+                rotation_scheme="shared_seed",
             )
             policy = DiscreteQLearningPolicy(
                 model=MaskedActor(), action_space=evaluator.env.action_space("player_0"),
@@ -56,9 +57,11 @@ class ExperimentProvenanceTests(unittest.TestCase):
             self.assertNotEqual(file_sha256(model_path), original_digest)
             output = root / "replay"
             with patch.multiple(config, EVAL_MAX_ACTIONS_PER_MATCH=1, EVAL_NUM_WORKERS=1,
-                                PHASE1_OPPONENT_WEIGHTS={"passive": 1.0}):
+                                PHASE1_OPPONENT_WEIGHTS={"passive": 1.0},
+                                EVAL_ROTATION_SCHEME="independent"):
                 repeated = replay_report(summary_path, output)["baseline"]
             _, repeated_summary, after = self.read_report(output, repeated.evaluation_id)
+            self.assertEqual(repeated_summary["rotation_scheme"], "shared_seed")
             self.assertEqual(repeated_summary["provenance"]["model"]["created_step"], 125_000)
             self.assertEqual(repeated_summary["provenance"]["model"]["sha256"], original_digest)
             changing = {"evaluation_id", "checkpoint", "baseline_checkpoint"}

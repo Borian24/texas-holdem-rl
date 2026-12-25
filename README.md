@@ -408,14 +408,25 @@ Jeden wiersz odpowiada jednej próbie turniejowej, również zakończonej
 na limicie akcji lub rozdań. Nieznane miejsce i NPS mają wartość `null`.
 Zapisana zmiana żetonów dotyczy rozliczonych rozdań i może wynosić zero.
 
-Domyślnie cztery rotacje miejsc współdzielą seed talii w obrębie grupy.
-Każdy wiersz JSONL zawiera `rotation_group`. Przedział dla średniej zmiany
-żetonów korzysta z bootstrapu całych grup, także gdy ostatnia grupa jest
-niepełna. Pokazywana jest połowa szerokości przybliżonego symetrycznego
-przedziału 95%. Przy jednej grupie przedział pozostaje pusty.
-Przy pełnym wznowieniu z wcześniejszego checkpointu i odtworzeniu starego
-raportu zachowujemy zapisany protokół losowania, żeby porównania używały
-tych samych seedów.
+Schemat rotacji ustawia `EVAL_ROTATION_SCHEME` w `src/config.py`.
+
+| Wartość | Losowanie talii przy 200 turniejach | Przedział dla średniej zmiany żetonów |
+| --- | --- | --- |
+| `independent` (domyślny) | 200 różnych seedów, po 50 turniejów na każdej pozycji | przybliżony przedział 95% oparty na niezależnych próbach |
+| `shared_seed` | 50 grup po 4 rotacje, po jednym wspólnym seedzie w grupie | bootstrap całych grup, także przy niepełnej ostatniej grupie |
+
+W obu schematach uczeń zmienia miejsce po każdej próbie, a panel i seed
+pozwalają parować turnieje różnych modeli. Każdy wiersz JSONL zawiera
+`rotation_group` (numer grupy lub `null` dla schematu independent).
+Raport podaje połowę szerokości przybliżonego symetrycznego przedziału 95%.
+Przy mniej niż dwóch niezależnych próbach lub grupach przedział pozostaje
+pusty.
+
+Nowy trening i samodzielna ewaluacja korzystają z konfiguracji.
+Pełne wznowienie zachowuje schemat z checkpointu, aby wyniki dawnych i nowych
+checkpointów były porównywalne. Odtworzenie raportu używa zapisanego
+schematu. Zmianę schematu dla eksperymentu wprowadź przed rozpoczęciem
+nowego przebiegu.
 
 Do porównań sparowanych użyj panelu, seedu turnieju i miejsca ucznia.
 Porównuj próby z tej samej wersji schematu ziaren i z tym samym składem

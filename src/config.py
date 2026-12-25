@@ -86,6 +86,14 @@ FINAL_EVAL_TOURNAMENTS_PER_SUITE = 200
 EVAL_VALIDATION_SEED = 20_260
 EVAL_FINAL_SEED = 90_260
 
+# "independent": każdy turniej ma własny seed talii.
+# "shared_seed": kolejne cztery miejsca ucznia współdzielą seed talii,
+# a przedział ufności grupuje te próby.
+EVAL_ROTATION_SCHEME = "independent"
+
+if EVAL_ROTATION_SCHEME not in {"independent", "shared_seed"}:
+    raise ValueError(f"Nieznany schemat rotacji ewaluacji: {EVAL_ROTATION_SCHEME!r}")
+
 # Cztery niezależne zestawy przeciwników są liczone jednocześnie. Każdy proces
 # ma własne środowisko i kopię małej sieci, więc nie współdzieli zmiennego stanu
 # turnieju. Jeden wątek PyTorch na proces zapobiega nadmiernemu wykorzystaniu

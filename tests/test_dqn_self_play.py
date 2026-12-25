@@ -31,6 +31,7 @@ class DQNSelfPlayTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]), patch.multiple(
             config,
             TRAINING_PHASE=2,
+            EVAL_ROTATION_SCHEME="shared_seed",
             DQN_BUFFER_WARMUP=7,
             DQN_BUFFER_SIZE=64,
             DQN_BATCH_SIZE=4,
@@ -123,9 +124,12 @@ class DQNSelfPlayTests(unittest.TestCase):
             with patch.object(config, "PLACEMENT_REWARD_WEIGHT", different_weight):
                 with self.assertRaisesRegex(ValueError, "placement_reward_weight"):
                     train("incompatible", resume_path=initial)
-            resumed = train("resumed", resume_path=initial)
+            self.assertEqual(state["validation_rotation_scheme"], "shared_seed")
+            with patch.object(config, "EVAL_ROTATION_SCHEME", "independent"):
+                resumed = train("resumed", resume_path=initial)
             resumed_state = torch.load(resumed, weights_only=True)
             self.assertEqual(resumed_state["completed_env_steps"], 16)
+            self.assertEqual(resumed_state["validation_rotation_scheme"], "shared_seed")
             resumed_session = resumed_state["training_session"]
             self.assertEqual(resumed_session["run_id"], session["run_id"])
             self.assertNotEqual(resumed_session["session_id"], session["session_id"])

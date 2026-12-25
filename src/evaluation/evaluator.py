@@ -57,6 +57,15 @@ GROUPED_ROTATIONS = "shared_seed"
 INDEPENDENT_ROTATIONS = "independent"
 
 
+def resolve_rotation_scheme(rotation_scheme: str | None = None) -> str:
+    """Użyj domyślnej konfiguracji albo jawnego schematu zapisanego w raporcie."""
+    if rotation_scheme is None:
+        rotation_scheme = config.EVAL_ROTATION_SCHEME
+    if rotation_scheme not in (GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS):
+        raise ValueError(f"Nieznany schemat rotacji w ewaluacji: {rotation_scheme!r}")
+    return rotation_scheme
+
+
 @contextmanager
 def evaluation_torch_context():
     """Izoluje losowość i ustawienia obliczeń Torch na czas ewaluacji."""
@@ -526,7 +535,7 @@ class BasePokerEvaluator:
         model_origin_sha256: str | None = None,
         model_session_id: str | None = None,
         expected_baseline_sha256: str | None = None,
-        rotation_scheme: str = GROUPED_ROTATIONS,
+        rotation_scheme: str | None = None,
     ) -> None:
         self.training_run_id = training_run_id
         self.training_seed = training_seed
@@ -535,9 +544,7 @@ class BasePokerEvaluator:
         self.model_origin_sha256 = model_origin_sha256
         self.model_session_id = model_session_id
         self.expected_baseline_sha256 = expected_baseline_sha256
-        if rotation_scheme not in (GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS):
-            raise ValueError(f"Nieznany schemat rotacji w ewaluacji: {rotation_scheme!r}")
-        self.rotation_scheme = rotation_scheme
+        self.rotation_scheme = resolve_rotation_scheme(rotation_scheme)
         self.num_tournaments = num_tournaments
         self.model_path = Path(model_path)
         self.baseline_model_path = Path(baseline_model_path) if baseline_model_path else None

@@ -1,6 +1,12 @@
 """Rotacje miejsc są jedną jednostką losowania przedziału ufności (#59)."""
 
 import unittest
+from unittest.mock import patch
+import math
+
+import numpy as np
+
+import config
 
 from evaluation.evaluator import BasePokerEvaluator, EvaluationAccumulator
 
@@ -35,7 +41,8 @@ class RotationIntervalTests(unittest.TestCase):
         class Evaluator(BasePokerEvaluator):
             algorithm_name = "dqn"
 
-        evaluator = Evaluator(num_tournaments=5)
+        with patch.object(config, "EVAL_ROTATION_SCHEME", "shared_seed"):
+            evaluator = Evaluator(num_tournaments=5)
         result = evaluator.evaluate(
             suites=("random",), learner_mode="random", save_report=False, seed_base=456,
         )["random"]
@@ -46,3 +53,30 @@ class RotationIntervalTests(unittest.TestCase):
         self.assertNotEqual(trials[0]["tournament_seed"], trials[4]["tournament_seed"])
         self.assertEqual(len({row["policy_seed"] for row in trials[:4]}), 4)
         self.assertIsNotNone(result.chip_delta_ci95)
+
+    def test_independent_configuration_uses_separate_seeds_and_confidence_interval(self):
+        class Evaluator(BasePokerEvaluator):
+            algorithm_name = "dqn"
+
+        with patch.object(config, "EVAL_ROTATION_SCHEME", "independent"):
+            evaluator = Evaluator(num_tournaments=5)
+        result = evaluator.evaluate(
+            suites=("random",), learner_mode="random", save_report=False, seed_base=456,
+        )["random"]
+        trials = result.tournament_trials
+        self.assertEqual([row["learner_seat"] for row in trials], [0, 1, 2, 3, 0])
+        self.assertEqual(len({row["tournament_seed"] for row in trials}), 5)
+        self.assertTrue(all(row["rotation_group"] is None for row in trials))
+        deltas = [row["chip_delta"] for row in trials]
+        expected = 1.96 * np.std(deltas, ddof=1) / math.sqrt(len(deltas))
+        self.assertAlmostEqual(result.chip_delta_ci95, expected)
+
+    def test_explicit_setting_overrides_configuration(self):
+        class Evaluator(BasePokerEvaluator):
+            algorithm_name = "dqn"
+
+        with patch.object(config, "EVAL_ROTATION_SCHEME", "independent"):
+            evaluator = Evaluator(rotation_scheme="shared_seed")
+            self.assertEqual(evaluator.rotation_scheme, "shared_seed")
+            with self.assertRaisesRegex(ValueError, "schemat rotacji"):
+                Evaluator(rotation_scheme="invalid")

@@ -20,7 +20,7 @@ from tianshou.env import PettingZooEnv, SubprocVectorEnv
 import config
 from checkpoints import load_policy_state
 from experiment_provenance import atomic_write, config_snapshot, file_sha256, runtime_provenance, write_json
-from evaluation.evaluator import GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS, summarize_evaluation
+from evaluation.evaluator import INDEPENDENT_ROTATIONS, resolve_rotation_scheme, summarize_evaluation
 from environment import TexasHoldemTournament
 from paths import algorithm_checkpoint_dir, ensure_output_directories
 from seeding import SEED_SCHEME_VERSION
@@ -174,7 +174,7 @@ class BasePokerTrainer:
         # ucznia, bez duplikowania wspólnej obsługi checkpointów i ewaluacji.
         self.evaluation_interval_steps = evaluation_interval_steps
         self.next_evaluation_step = evaluation_interval_steps
-        self.validation_rotation_scheme = GROUPED_ROTATIONS
+        self.validation_rotation_scheme = resolve_rotation_scheme()
         self.best_validation_score = float("-inf")
         self._best_checkpoint = None
         self._existing_checkpoints_preserved = False
@@ -508,8 +508,14 @@ class BasePokerTrainer:
         # Stary ranking był liczony na osobnych seedach dla kolejnych
         # miejsc. Pełne wznowienie zachowuje ten panel porównawczy.
         rotation = payload.get("validation_rotation_scheme", INDEPENDENT_ROTATIONS)
-        if rotation not in (GROUPED_ROTATIONS, INDEPENDENT_ROTATIONS):
-            raise ValueError(f"Nieznany zapisany schemat rotacji: {rotation!r}")
+        if rotation is None:
+            raise ValueError("Nieznany zapisany schemat rotacji: None")
+        rotation = resolve_rotation_scheme(rotation)
+        if rotation != self.validation_rotation_scheme:
+            print(
+                f"[WZNOWIENIE] Zachowano schemat ewaluacji {rotation!r} z checkpointu "
+                f"(ustawienie bieżące: {self.validation_rotation_scheme!r})."
+            )
         self.validation_rotation_scheme = rotation
 
     def _write_best_checkpoint(self, snapshot: dict) -> None:
@@ -611,7 +617,7 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
             training_run_id=getattr(self, "training_run_id", None),
-            rotation_scheme=getattr(self, "validation_rotation_scheme", GROUPED_ROTATIONS),
+            rotation_scheme=getattr(self, "validation_rotation_scheme", None),
             training_seed=getattr(self, "run_seed", None),
             training_session_id=getattr(self, "training_session_id", None),
             model_step=env_step,
@@ -668,7 +674,7 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
             training_run_id=getattr(self, "training_run_id", None),
-            rotation_scheme=getattr(self, "validation_rotation_scheme", GROUPED_ROTATIONS),
+            rotation_scheme=getattr(self, "validation_rotation_scheme", None),
             training_seed=getattr(self, "run_seed", None),
             training_session_id=getattr(self, "training_session_id", None),
             model_step=0,
@@ -735,7 +741,7 @@ class BasePokerTrainer:
             training_phase=self.training_phase,
             report_dir=self.evaluation_report_dir,
             training_run_id=getattr(self, "training_run_id", None),
-            rotation_scheme=getattr(self, "validation_rotation_scheme", GROUPED_ROTATIONS),
+            rotation_scheme=getattr(self, "validation_rotation_scheme", None),
             training_seed=getattr(self, "run_seed", None),
             training_session_id=getattr(self, "training_session_id", None),
             model_step=env_step,
@@ -770,7 +776,7 @@ class BasePokerTrainer:
                 training_phase=self.training_phase,
                 report_dir=self.evaluation_report_dir,
                 training_run_id=getattr(self, "training_run_id", None),
-                rotation_scheme=getattr(self, "validation_rotation_scheme", GROUPED_ROTATIONS),
+                rotation_scheme=getattr(self, "validation_rotation_scheme", None),
                 training_seed=getattr(self, "run_seed", None),
                 training_session_id=getattr(self, "training_session_id", None),
                 model_step=origin.get("step"),
