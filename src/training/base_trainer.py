@@ -19,7 +19,9 @@ from tianshou.env import PettingZooEnv, SubprocVectorEnv
 
 import config
 from checkpoints import load_policy_state
-from experiment_provenance import atomic_write, config_snapshot, file_sha256, runtime_provenance, write_json
+from experiment_provenance import (
+    atomic_write, config_snapshot, evaluation_settings, file_sha256, runtime_provenance, write_json,
+)
 from evaluation.evaluator import INDEPENDENT_ROTATIONS, resolve_rotation_scheme, summarize_evaluation
 from environment import TexasHoldemTournament
 from paths import algorithm_checkpoint_dir, ensure_output_directories
@@ -104,6 +106,7 @@ def save_training_state(
         "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
         "action_sizing_version": config.ACTION_SIZING_VERSION,
         "validation_suites": list(config.VALIDATION_SUITES),
+        "validation_settings": evaluation_settings(),
         "validation_seed": config.EVAL_VALIDATION_SEED,
         "validation_tournaments": config.EVAL_TOURNAMENTS_PER_SUITE,
         "require_complete_validation": config.REQUIRE_COMPLETE_VALIDATION,
@@ -505,6 +508,44 @@ class BasePokerTrainer:
                 raise ValueError(
                     f"Niezgodna konfiguracja eksperymentu: {key}. "
                     f"Checkpoint: {payload.get(key)!r}, aktualna: {value!r}."
+                )
+
+        # Korzystamy z tej samej listy ustawień co przepis ewaluacji. Dzięki
+        # temu zachowanie botów, środowisko i inferencja są sprawdzane razem.
+        if "validation_settings" in payload:
+            saved_settings = payload["validation_settings"]
+        else:
+            # Starszy stan pojedynczej sesji zapisał pełną konfigurację, więc
+            # możemy sprawdzić ją bez zgadywania. Po wcześniejszych wznowieniach
+            # stary ranking mógł już mieszać wyniki z różnych konfiguracji.
+            if session.get("previous_session_id") is not None and math.isfinite(
+                float(payload.get("best_validation_score", float("-inf")))
+            ):
+                raise ValueError(
+                    "Starszy checkpoint zawiera ranking z kilku sesji bez gwarancji zgodności walidacji. "
+                    "Rozpocznij nowy eksperyment z samych wag."
+                )
+            saved_settings = session.get("configuration")
+        if not isinstance(saved_settings, dict):
+            raise ValueError("Checkpoint nie zawiera konfiguracji warunków walidacji.")
+
+        for key, value in evaluation_settings().items():
+            # Liczba procesów zmienia wyłącznie równoległość. Parametry IQN
+            # dotyczą tylko tego algorytmu, więc nie blokują np. wznowienia PPO.
+            if key == "EVAL_NUM_WORKERS" or (key.startswith("IQN_") and self.algo_name != "iqn"):
+                continue
+            saved = saved_settings.get(key)
+            if key == "PHASE1_OPPONENT_WEIGHTS" and isinstance(saved, dict):
+                # RNG losuje rywali z uporządkowanej listy kluczy. Zmiana ich
+                # kolejności zmienia przypisania rywali nawet przy tych samych wagach.
+                saved, value = list(saved.items()), list(value.items())
+            if key == "MIXED_ACTION_WEIGHTS" and isinstance(saved, (list, tuple)):
+                saved, value = tuple(saved), tuple(value)
+            if key not in saved_settings or saved != value:
+                raise ValueError(
+                    f"Niezgodna konfiguracja walidacji: {key}. "
+                    f"Checkpoint: {saved!r}, aktualna: {value!r}. "
+                    "Rozpocznij nowy eksperyment z samych wag."
                 )
 
         # Stary ranking był liczony na osobnych seedach dla kolejnych

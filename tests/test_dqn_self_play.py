@@ -124,6 +124,10 @@ class DQNSelfPlayTests(unittest.TestCase):
             with patch.object(config, "PLACEMENT_REWARD_WEIGHT", different_weight):
                 with self.assertRaisesRegex(ValueError, "placement_reward_weight"):
                     train("incompatible", resume_path=initial)
+            self.assertEqual(state["validation_settings"]["MIXED_ACTION_WEIGHTS"], config.MIXED_ACTION_WEIGHTS)
+            with patch.object(config, "MIXED_ACTION_WEIGHTS", (0.50, 0.35, 0.08, 0.05, 0.02)):
+                with self.assertRaisesRegex(ValueError, "MIXED_ACTION_WEIGHTS"):
+                    train("incompatible_mixed", resume_path=initial)
             self.assertEqual(state["action_sizing_version"], config.ACTION_SIZING_VERSION)
             with patch.object(config, "ACTION_SIZING_VERSION", config.ACTION_SIZING_VERSION + 1):
                 with self.assertRaisesRegex(ValueError, "action_sizing_version"):
