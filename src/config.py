@@ -10,6 +10,7 @@ TRAINING_DECISIONS = TRAINING_DECISIONS_BY_PHASE[TRAINING_PHASE]
 
 
 ACTION_SPACE = 5                    # nie zmieniać
+ACTION_SIZING_VERSION = 2           # wersja semantyki akcji, nie hiperparametr
 STARTING_CHIPS = 200                # nie zmieniać
 NUM_PLAYERS = 4                     # nie zmieniać
 

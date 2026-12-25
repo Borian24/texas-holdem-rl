@@ -739,6 +739,7 @@ class BasePokerEvaluator:
                         "recipe": {
                             "settings": settings,
                             "seed_scheme_version": SEED_SCHEME_VERSION,
+                            "action_sizing_version": config.ACTION_SIZING_VERSION,
                             "rotation_scheme": self.rotation_scheme,
                             "num_tournaments": self.num_tournaments,
                             "seed_base": seed_base,
@@ -971,6 +972,7 @@ class BasePokerEvaluator:
             "deterministic_algorithms": config.EVAL_DETERMINISTIC_ALGORITHMS,
             "suites": list(results),
             "rotation_scheme": self.rotation_scheme,
+            "action_sizing_version": config.ACTION_SIZING_VERSION,
             "reward_mode": config.REWARD_MODE,
             "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
             "selection_metric": config.CHECKPOINT_SELECTION_METRIC,

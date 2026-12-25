@@ -102,6 +102,7 @@ def save_training_state(
         "completed_env_steps": env_step,
         "best_validation_score": best_validation_score,
         "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+        "action_sizing_version": config.ACTION_SIZING_VERSION,
         "validation_suites": list(config.VALIDATION_SUITES),
         "validation_seed": config.EVAL_VALIDATION_SEED,
         "validation_tournaments": config.EVAL_TOURNAMENTS_PER_SUITE,
@@ -486,6 +487,7 @@ class BasePokerTrainer:
                 raise ValueError(f"Niezgodna konfiguracja eksperymentu: {key}.")
 
         expected = {
+            "action_sizing_version": config.ACTION_SIZING_VERSION,
             "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
             "validation_suites": list(config.VALIDATION_SUITES),
             "validation_seed": config.EVAL_VALIDATION_SEED,

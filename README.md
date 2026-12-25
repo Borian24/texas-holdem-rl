@@ -130,11 +130,23 @@ przyznajemy remisującym zwycięzcom w kolejności miejsc, zaczynając za button
 
 ## Minimalne podbicie
 
-`Raise Half Pot` wpłaca połowę bieżącej puli zaokrągloną w dół,
-a `Raise Pot` wpłaca całą bieżącą pulę. W obu przypadkach wpłata obejmuje
-kwotę do sprawdzenia. Maska wyłącza ruch, jeśli pozostała część wpłaty
-nie wystarcza do pełnego podbicia. Przykładowo przy blindach 1/2 pierwszy
-gracz potrzebuje wpłaty co najmniej 4 żetonów, żeby podbić.
+Dostępne są dwie wielkości podbić. Pula oznacza żetony na stole sprzed
+wykonania akcji, a `to-call` to kwota potrzebna do wyrównania stawki.
+
+- `Raise Half Pot`: `to-call + max(minimalne podbicie, floor(pula / 2))`.
+- `Raise Pot`: `to-call + max(minimalne podbicie, pula)`.
+- `All-in`: wszystkie pozostałe żetony gracza, jeśli ruch zwiększa stawkę.
+
+Przy blindach 1/2, puli 3 i standardowym stacku 200 pierwszy gracz może
+wyrównać za 2, podbić za 4 lub 5, wejść all-in za 200 albo spasować.
+Maska wyłącza zwykłe podbicie, jeśli wpłata jest większa lub równa
+pozostałemu stackowi. Jeśli obie kwoty podbić osiągają to samo minimum,
+obie akcje są równoważne. Zasady obowiązują na wszystkich ulicach.
+
+Wersja wielkości podbić (`ACTION_SIZING_VERSION`) jest zapisywana w stanie
+treningu i w raportach. Pełne wznowienie i odtworzenie raportu wymagają
+zgodnej wersji zasad, ponieważ wcześniejsze wyniki i doświadczenia mają
+inną semantykę akcji. Wagi można nadal wczytać do nowej ewaluacji.
 
 Minimum na początku każdej ulicy to jeden duży blind. Pełne podbicie
 ustala nowe minimum równe wzrostowi stawki. Krótki all-in może zwiększyć

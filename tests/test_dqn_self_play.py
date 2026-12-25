@@ -124,6 +124,10 @@ class DQNSelfPlayTests(unittest.TestCase):
             with patch.object(config, "PLACEMENT_REWARD_WEIGHT", different_weight):
                 with self.assertRaisesRegex(ValueError, "placement_reward_weight"):
                     train("incompatible", resume_path=initial)
+            self.assertEqual(state["action_sizing_version"], config.ACTION_SIZING_VERSION)
+            with patch.object(config, "ACTION_SIZING_VERSION", config.ACTION_SIZING_VERSION + 1):
+                with self.assertRaisesRegex(ValueError, "action_sizing_version"):
+                    train("incompatible_sizing", resume_path=initial)
             self.assertEqual(state["validation_rotation_scheme"], "shared_seed")
             with patch.object(config, "EVAL_ROTATION_SCHEME", "independent"):
                 resumed = train("resumed", resume_path=initial)

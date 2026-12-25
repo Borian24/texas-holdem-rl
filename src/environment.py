@@ -10,6 +10,7 @@ from rlcard.games.limitholdem.utils import compare_hands
 from rlcard.games.nolimitholdem.game import Stage
 
 import config
+from betting import PokerBettingRound
 from placement import placement_reward
 from observation import schema
 from observation.actions import ActionHistory
@@ -165,6 +166,12 @@ class TexasHoldemTournament(AECEnv):
         self._hand_number += 1
         _, rlcard_player_id = self.rlcard_env.reset()
 
+        # Zmieniamy wyłącznie rundę licytacji. RLCard nadal odpowiada za
+        # rozdawanie kart, przechodzenie ulic i pozostałe rodzaje ruchów.
+        game = self.rlcard_env.game
+        game.round = PokerBettingRound(num_active, game.big_blind, game.dealer, game.np_random)
+        game.round.start_new_round(rlcard_player_id, [player.in_chips for player in game.players])
+
         if num_active == 2:
             # RLCard 1.2.0 ustawia SB za buttonem także w heads-up. Tutaj
             # button wpłaca SB i zaczyna preflop. Nie przesuwamy dealer_id,
@@ -294,10 +301,10 @@ class TexasHoldemTournament(AECEnv):
     def _reset_raise_rights(self):
         """Na każdej ulicy minimalne otwarcie wynosi jeden duży blind."""
         game = self.rlcard_env.game
-        self._min_raise = game.big_blind
+        game.round.min_raise = game.big_blind
         self._bet_at_last_action = {}
 
-    def _raise_action_allowed(self, action):
+    def _raise_action_allowed(self):
         game = self.rlcard_env.game
         player_id = game.game_pointer
         if not any(
@@ -307,20 +314,11 @@ class TexasHoldemTournament(AECEnv):
             return False
         current_bet = max(game.round.raised)
         last_bet = self._bet_at_last_action.get(player_id)
-        if last_bet is not None and current_bet - last_bet < self._min_raise:
+        if last_bet is not None and current_bet - last_bet < game.round.min_raise:
             return False
 
-        if action == schema.ACTION_ALL_IN:
-            # RLCard sprawdza osobno, czy all-in jest dostępny. Krótki all-in
-            # może podnieść stawkę o mniej niż pełne przebicie.
-            return True
-
-        # RLCard pobiera pół puli lub pulę jako całą wpłatę, łącznie
-        # z kwotą do sprawdzenia. Minimum dotyczy samego wzrostu stawki.
-        payment = game.dealer.pot
-        if action == schema.ACTION_RAISE_HALF_POT:
-            payment = int(payment / 2)
-        return game.round.raised[player_id] + payment - current_bet >= self._min_raise
+        # Kwoty i dostępność ze względu na stack sprawdza PokerBettingRound.
+        return True
 
     def _street_contributions(self):
         """Zwróć faktyczne, a nie żądane przez RLCard, wpłaty na ulicy."""
@@ -367,7 +365,7 @@ class TexasHoldemTournament(AECEnv):
         
         action_mask = np.zeros(config.ACTION_SPACE, dtype=np.int8)
         for action_id in state['legal_actions']:
-            if action_id not in RAISE_ACTIONS or self._raise_action_allowed(action_id):
+            if action_id not in RAISE_ACTIONS or self._raise_action_allowed():
                 action_mask[action_id] = 1
 
         # Zaczynamy od czterech stałych miejsc. Zbankrutowani gracze pozostają
@@ -520,7 +518,7 @@ class TexasHoldemTournament(AECEnv):
                 f"maska {mask.tolist()}, dozwolone przez RLCard: {[a.value for a in legal]}"
             )
 
-        if action in RAISE_ACTIONS and not self._raise_action_allowed(action):
+        if action in RAISE_ACTIONS and not self._raise_action_allowed():
             raise IllegalActionError(
                 f"Turniej {self.tournament_id}, {self.agent_selection}: akcja {action}, "
                 "podbicie niedozwolone w bieżącym stanie licytacji."
@@ -571,9 +569,9 @@ class TexasHoldemTournament(AECEnv):
             self._reset_raise_rights()
         else:
             contribution = street_contributions[rlcard_idx] + (player.in_chips - before_payment)
-            raise_size = contribution - highest_contribution
-            if raise_size >= self._min_raise:
-                self._min_raise = raise_size
+            raise_size = int(contribution - highest_contribution)
+            if raise_size >= self.rlcard_env.game.round.min_raise:
+                self.rlcard_env.game.round.min_raise = raise_size
             # Krótkie all-iny nie zmieniają minimum. Różnicę między bieżącą
             # stawką i stawką po ostatnim ruchu liczymy osobno dla każdego gracza.
             self._bet_at_last_action[rlcard_idx] = max(highest_contribution, contribution)

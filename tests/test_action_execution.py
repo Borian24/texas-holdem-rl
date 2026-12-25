@@ -21,6 +21,7 @@ class ActionExecutionTests(unittest.TestCase):
     def test_illegal_action_leaves_table_unchanged(self):
         env = TexasHoldemTournament()
         env.reset(seed=10)
+        env.step(schema.ACTION_ALL_IN)
         actor = env.agent_selection
         obs = env.observe(actor)
         masked = int(np.flatnonzero(obs["action_mask"] == 0)[0])
@@ -36,9 +37,9 @@ class ActionExecutionTests(unittest.TestCase):
                 self.assertEqual(vars(env.opponent_stats), stats)
                 self.assertEqual(env.rewards, rewards)
                 engine.assert_not_called()
-            env.step(np.int64(schema.ACTION_ALL_IN))
-            engine.assert_called_once_with(schema.ACTION_ALL_IN)
-            self.assertEqual(env.action_history.last_actions[actor], schema.ACTION_ALL_IN)
+            env.step(np.int64(schema.ACTION_CHECK_CALL))
+            engine.assert_called_once_with(schema.ACTION_CHECK_CALL)
+            self.assertEqual(env.action_history.last_actions[actor], schema.ACTION_CHECK_CALL)
 
     def test_incorrect_mask_cannot_trigger_rlcard_fallback(self):
         env = TexasHoldemTournament()
@@ -77,8 +78,8 @@ class ActionExecutionTests(unittest.TestCase):
     def test_illegal_proposal_stops_learner_and_baseline_without_report(self):
         for suite, actor in (("passive", "player_0"), ("baseline", "player_3")):
             with self.subTest(suite=suite), patch.object(EvaluationAccumulator, "record_action") as record:
-                with self.assertRaisesRegex(RuntimeError, f"turniej 1.*{actor}.*akcja 2.*maska"):
-                    self.evaluate(schema.ACTION_RAISE_HALF_POT, suite)
+                with self.assertRaisesRegex(RuntimeError, f"turniej 1.*{actor}.*akcja 5.*maska"):
+                    self.evaluate(config.ACTION_SPACE, suite)
                 record.assert_not_called()
                 self.assertFalse(list(self.reports.iterdir()))
 

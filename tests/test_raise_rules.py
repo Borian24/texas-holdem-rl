@@ -31,12 +31,12 @@ class RaiseRulesTests(unittest.TestCase):
         self.assertEqual(env.agent_selection, "player_3")
         self.assertAlmostEqual(env.observe("player_3")["observation"][schema.TO_CALL_INDEX], 2 / 800)
         self.assertEqual(game.dealer.pot, 2)
-        self.assert_mask(env, [1, 1, 0, 0, 1])
+        self.assert_mask(env, [1, 1, 1, 1, 1])
         self.pay(env, schema.ACTION_CHECK_CALL, 2)
         self.assertEqual(game.players[2].in_chips, 1)
         self.assertEqual(game.dealer.pot, 4)
-        self.pay(env, schema.ACTION_RAISE_POT, 4)
-        self.assertEqual(max(game.round.raised), 4)
+        self.pay(env, schema.ACTION_RAISE_POT, 6)
+        self.assertEqual(max(game.round.raised), 6)
 
     def test_short_big_blind_in_heads_up_does_not_require_unmatched_call(self):
         env = TexasHoldemTournament()
@@ -60,19 +60,50 @@ class RaiseRulesTests(unittest.TestCase):
         self.pay(env, schema.ACTION_CHECK_CALL, 98)
         self.assertEqual(sum(env.tournament_chips.values()), 800)
 
-    def test_blinds_and_minimum_after_a_full_raise(self):
+    def test_blinds_allow_both_opening_raises(self):
+        for action, payment in ((schema.ACTION_RAISE_HALF_POT, 4), (schema.ACTION_RAISE_POT, 5)):
+            with self.subTest(action=action):
+                env = TexasHoldemTournament()
+                env.reset(seed=10)
+                game = env.rlcard_env.game
+                self.assert_mask(env, [1, 1, 1, 1, 1])
+                self.pay(env, action, payment)
+                self.assertEqual(max(game.round.raised), payment)
+                self.assertEqual(game.dealer.pot, 3 + payment)
+                self.assertEqual(game.round.min_raise, payment - 2)
+
+    def test_minimum_after_a_full_raise(self):
         env = TexasHoldemTournament()
         env.reset(seed=10)
-        self.assert_mask(env, [1, 1, 0, 0, 1])
-        with self.assertRaises(IllegalActionError):
-            env.step(schema.ACTION_RAISE_POT)
-        self.assertEqual(env.agent_selection, "player_3")
-        self.pay(env, schema.ACTION_CHECK_CALL, 2)
-        self.assert_mask(env, [1, 1, 0, 1, 1])
-        self.pay(env, schema.ACTION_RAISE_POT, 5)  # z 2 do 5, minimum rośnie do 3
-        self.assert_mask(env, [1, 1, 0, 1, 1])
-        self.pay(env, schema.ACTION_RAISE_POT, 10)  # z 5 do 11 (SB już wpłacił 1)
-        self.assertEqual(max(env.rlcard_env.game.round.raised), 11)
+        self.pay(env, schema.ACTION_RAISE_POT, 5)
+        self.assert_mask(env, [1, 1, 1, 1, 1])
+        self.pay(env, schema.ACTION_RAISE_POT, 13)  # call 5 + pula 8
+        self.assertEqual(env.rlcard_env.game.round.min_raise, 8)
+        self.pay(env, schema.ACTION_RAISE_HALF_POT, 22)  # SB: call 12 + pół puli 10
+        self.assertEqual(max(env.rlcard_env.game.round.raised), 23)
+
+    def test_short_stack_masks_unaffordable_raises(self):
+        for stack, expected in ((4, [1, 1, 0, 0, 1]), (5, [1, 1, 1, 0, 1]),
+                                (6, [1, 1, 1, 1, 1]), (2, [1, 1, 0, 0, 0])):
+            with self.subTest(stack=stack):
+                env = self._deal_with_stacks([400 - stack, 200, 200, stack])
+                self.assert_mask(env, expected)
+                if not expected[3]:
+                    with self.assertRaises(IllegalActionError):
+                        env.step(schema.ACTION_RAISE_POT)
+
+    def test_postflop_raise_uses_pot_and_resets_minimum(self):
+        env = TexasHoldemTournament()
+        env.reset(seed=10)
+        for _ in range(4):
+            env.step(schema.ACTION_CHECK_CALL)
+        game = env.rlcard_env.game
+        self.assertEqual(game.stage.value, schema.STREET_FLOP)
+        self.assertEqual(game.round.min_raise, 2)
+        self.assertEqual(game.dealer.pot, 8)
+        self.pay(env, schema.ACTION_RAISE_HALF_POT, 4)
+        self.assertEqual(max(game.round.raised), 4)
+        self.assertEqual(game.round.min_raise, 4)
 
     def test_short_all_ins_reopen_only_when_the_player_faces_a_full_raise(self):
         for second_all_in in (False, True):
@@ -80,28 +111,28 @@ class RaiseRulesTests(unittest.TestCase):
                 env = TexasHoldemTournament()
                 env.reset(seed=10)
                 env.opponent_stats.finish_hand(showdown_players=(), winners=())
-                bb_stack = 8 if second_all_in else 200
+                bb_stack = 12 if second_all_in else 200
                 env.tournament_chips.update(
-                    player_0=594 - bb_stack, player_1=6, player_2=bb_stack, player_3=200
+                    player_0=592 - bb_stack, player_1=8, player_2=bb_stack, player_3=200
                 )
                 env._start_new_hand()
                 self.pay(env, schema.ACTION_CHECK_CALL, 2)
-                self.pay(env, schema.ACTION_RAISE_POT, 5)
+                self.pay(env, schema.ACTION_RAISE_POT, 7)
                 self.assert_mask(env, [1, 1, 0, 0, 1])
-                self.pay(env, schema.ACTION_ALL_IN, 5)  # SB do 6, wzrost o 1
+                self.pay(env, schema.ACTION_ALL_IN, 7)  # SB do 8, wzrost o 1
                 self.assertEqual(env.agent_selection, "player_2")
                 if second_all_in:
                     self.assert_mask(env, [1, 1, 0, 0, 1])
-                    self.pay(env, schema.ACTION_ALL_IN, 6)  # BB do 8, wzrost o 2
+                    self.pay(env, schema.ACTION_ALL_IN, 10)  # BB do 12, wzrost o 4
                 else:
                     # BB jeszcze nie działał i może podbić nawet po krótkim all-inie.
                     self.assert_mask(env, [1, 1, 1, 1, 1])
-                    self.pay(env, schema.ACTION_CHECK_CALL, 4)
-                self.pay(env, schema.ACTION_CHECK_CALL, 6 if second_all_in else 4)
+                    self.pay(env, schema.ACTION_CHECK_CALL, 6)
+                self.pay(env, schema.ACTION_CHECK_CALL, 10 if second_all_in else 6)
                 self.assertEqual(env.agent_selection, "player_0")
                 if second_all_in:
                     self.assert_mask(env, [1, 1, 1, 1, 1])
-                    self.pay(env, schema.ACTION_RAISE_HALF_POT, 13)
+                    self.pay(env, schema.ACTION_RAISE_HALF_POT, 24)
                 else:
                     self.assert_mask(env, [1, 1, 0, 0, 0])
                     with self.assertRaises(IllegalActionError):

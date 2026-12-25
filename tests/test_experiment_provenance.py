@@ -70,6 +70,13 @@ class ExperimentProvenanceTests(unittest.TestCase):
                 [{k: v for k, v in row.items() if k not in changing} for row in after],
             )
 
+            self.assertEqual(provenance["recipe"]["action_sizing_version"], config.ACTION_SIZING_VERSION)
+            legacy_report = reports / "legacy_summary.json"
+            provenance["recipe"].pop("action_sizing_version")
+            legacy_report.write_text(json.dumps(summary))
+            with self.assertRaisesRegex(ValueError, "wersji wielkości podbić"):
+                replay_report(legacy_report, output)
+
             archived = resolve_weights(summary_path, provenance["model"])
             archived.write_bytes(b"corrupt")
             with self.assertRaisesRegex(ValueError, "SHA-256"):

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 
+import config
 from evaluation.evaluator import INDEPENDENT_ROTATIONS
 from evaluation.evaluator_dqn import DQNEvaluator
 from evaluation.evaluator_iqn import IQNEvaluator
@@ -28,6 +29,9 @@ def replay_report(report: Path, output_dir: Path | None = None):
     recipe = provenance["recipe"]
     if recipe["seed_scheme_version"] != SEED_SCHEME_VERSION:
         raise ValueError("Wersja schematu ziaren różni się od zapisanej w raporcie.")
+
+    if recipe.get("action_sizing_version") != config.ACTION_SIZING_VERSION:
+        raise ValueError("Raport używa innej wersji wielkości podbić. Odtwórz go w pierwotnej wersji kodu.")
 
     learner = resolve_weights(report, provenance["model"])
     baseline = resolve_weights(report, provenance["baseline"])
