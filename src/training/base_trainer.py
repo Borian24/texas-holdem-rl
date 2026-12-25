@@ -398,6 +398,10 @@ class BasePokerTrainer:
 
         kwargs["validation_inference_mode"] = config.EVAL_INFERENCE_MODES[self.algo_name]
         kwargs["validation_rotation_scheme"] = self.validation_rotation_scheme
+        kwargs["evaluation_schedule"] = {
+            "interval": self.evaluation_interval_steps,
+            "next_step": self.next_evaluation_step,
+        }
         kwargs["run_seed"] = self.run_seed
 
         if self.training_phase == 2:
@@ -668,6 +672,60 @@ class BasePokerTrainer:
 
             self.best_validation_score = score
             print(f"[ZAPIS] Nowy najlepszy model. Macro-NPS = {score:.6f}")
+
+    def initialize_evaluation_schedule(self, resume_payload: dict | None) -> None:
+        """Przywróć również próg, którego walidacja jeszcze się nie zakończyła."""
+        interval = self.evaluation_interval_steps
+        if type(interval) is not int or interval <= 0:
+            raise ValueError("Interwał walidacji musi być dodatnią liczbą całkowitą.")
+        future_step = (self.starting_step // interval + 1) * interval
+        self.next_evaluation_step = future_step
+        if resume_payload is None or "algorithm_state" not in resume_payload:
+            return
+
+        if "evaluation_schedule" not in resume_payload:
+            # Starszy stan nie rozróżnia checkpointu sprzed i po walidacji.
+            # Bezpieczniej ocenić zapisane wagi ponownie niż pominąć kandydata.
+            if self.starting_step >= interval:
+                self.next_evaluation_step = future_step - interval
+                print("[WZNOWIENIE] Starszy checkpoint: powtórzymy walidację zapisanych wag.")
+            return
+
+        saved = resume_payload["evaluation_schedule"]
+        if not isinstance(saved, dict) or saved.get("interval") != interval:
+            raise ValueError("Niezgodny interwał walidacji w checkpoincie.")
+        next_step = saved.get("next_step")
+        if type(next_step) is not int or not 0 < next_step <= future_step or next_step % interval:
+            raise ValueError("Niepoprawny następny próg walidacji w checkpoincie.")
+        self.next_evaluation_step = next_step
+
+    def run_checkpointed_validation(self, algorithm, env_step: int, **checkpoint_kwargs) -> None:
+        """Zapisz stan przed oceną, a po niej zapisuj ranking i kolejny próg razem."""
+        if env_step < self.next_evaluation_step:
+            return
+        path = self.checkpoint_dir / "training_state_latest.pth"
+        previous_step = self.next_evaluation_step
+        previous_score = self.best_validation_score
+        previous_best = self._best_checkpoint
+        self.save_training_checkpoint(algorithm, env_step, path,
+                                      best_validation_score=previous_score, **checkpoint_kwargs)
+        try:
+            self.run_periodic_evaluation(env_step=env_step, learner_policy=algorithm.policy)
+            self.save_training_checkpoint(algorithm, env_step, path,
+                                          best_validation_score=self.best_validation_score, **checkpoint_kwargs)
+        except BaseException:
+            # Ctrl+C może nadejść po aktualizacji best.pth, ale przed zapisem
+            # kolejnego progu. Przywracamy poprzedni ranking, aby zapis awaryjny
+            # zawierał spójną informację o zaległej walidacji.
+            self.next_evaluation_step = previous_step
+            self.best_validation_score = previous_score
+            self._best_checkpoint = previous_best
+            if previous_best is not None:
+                self._write_best_checkpoint(previous_best)
+            else:
+                (self.checkpoint_dir / "best.pth").unlink(missing_ok=True)
+                (self.checkpoint_dir / "best_origin.json").unlink(missing_ok=True)
+            raise
 
     def run_periodic_evaluation(
         self,

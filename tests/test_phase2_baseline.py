@@ -249,6 +249,100 @@ class Phase2BaselineTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "harmonogram"):
                 trainer.initialize_historical_schedule(8, {"historical_schedule": {"interval": 4, "next_step": 16}})
 
+    def test_interrupted_validation_is_repeated_before_training_continues(self):
+        for module, trainer_class, algo, evaluator, base_argument, runtime_class in (
+            (train_dqn, train_dqn.DQNPokerTrainer, "DQN", train_dqn.DQNEvaluator, "baseline_model_path", "OffPolicyTrainer"),
+            (train_ppo, train_ppo.PPOPokerTrainer, "PPO", train_ppo.PPOEvaluator, "base_model_path", "OnPolicyTrainer"),
+            (train_iqn, train_iqn.IQNPokerTrainer, "IQN", train_iqn.IQNEvaluator, "base_model_path", "OffPolicyTrainer"),
+            (train_sac, train_sac.SACPokerTrainer, "DiscreteSAC", train_sac.SACEvaluator, "base_model_path", "OffPolicyTrainer"),
+        ):
+            with self.subTest(algo=algo), torch.random.fork_rng(devices=[]), patch.multiple(
+                config, TRAINING_PHASE=2, VALIDATION_SUITES=("baseline",),
+                DQN_BUFFER_WARMUP=2, IQN_BUFFER_WARMUP=2, SAC_BUFFER_WARMUP=2,
+                DQN_BUFFER_SIZE=64, PPO_BUFFER_SIZE=64, IQN_BUFFER_SIZE=64, SAC_BUFFER_SIZE=64,
+            ), patch("training.base_trainer.SubprocVectorEnv", DummyVectorEnv), patch(
+                "training.base_trainer.ensure_output_directories"
+            ), patch.object(module, "tensorboard_run_dir", side_effect=lambda name, run: self.root / "logs" / name / run):
+                root = self.root / algo
+                _, initial = self.initialize(module, trainer_class, algo, evaluator, 1, root / "phase1")
+                base = root / "phase1" / "best.pth"
+                torch.save(initial.policy.state_dict(), base)
+                events = []
+
+                def make_trainer(label, **kwargs):
+                    trainer = trainer_class(
+                        algo_name=evaluator.algorithm_name, training_phase=2, evaluator_class=evaluator,
+                        num_train_envs=1, num_test_envs=1, max_epochs=1, steps_per_epoch=4,
+                        evaluation_interval_steps=4, checkpoint_dir=root / label, run_name=label,
+                        env_factory=lambda: make_learner_env(123, evaluator.algorithm_name), **kwargs,
+                    )
+                    trainer.run_seed = 123
+                    self.addCleanup(trainer.train_envs.close)
+                    self.addCleanup(trainer.test_envs.close)
+                    return trainer
+
+                def run(trainer, runtime_run, evaluate):
+                    with patch.object(getattr(module, runtime_class), "run", runtime_run), \
+                            patch.object(evaluator, "evaluate", autospec=True, side_effect=evaluate), \
+                            patch.object(trainer, "run_initial_evaluation"), \
+                            patch.object(trainer, "run_final_evaluation"), \
+                            patch.object(trainer, "_log_evaluation_to_tensorboard"):
+                        trainer.setup_and_train()
+
+                def interrupted_run(runtime):
+                    runtime._env_step = 4
+                    if algo == "PPO":
+                        # Ostatni próg może wypaść dopiero po zakończeniu run().
+                        return SimpleNamespace(train_step=4, best_reward=0.0)
+                    runtime.params.training_fn(1, 4)
+                    self.fail("Walidacja powinna przerwać trening")
+
+                def interrupted_evaluation(evaluation, **kwargs):
+                    self.assertEqual(kwargs["step"], 4)
+                    events.append("interrupted")
+                    raise KeyboardInterrupt
+
+                interrupted = make_trainer("interrupted", **{base_argument: base})
+                run(interrupted, interrupted_run, interrupted_evaluation)
+                checkpoint = interrupted.checkpoint_dir / "training_state_latest.pth"
+                state = torch.load(checkpoint, weights_only=True)
+                self.assertEqual(state["completed_env_steps"], 4)
+                self.assertEqual(state["evaluation_schedule"], {"interval": 4, "next_step": 4})
+                self.assertEqual(state["best_validation_score"], float("-inf"))
+                original_weights = torch.load(interrupted.checkpoint_dir / "step_000000004.pth", weights_only=True)
+
+                def repeated_evaluation(evaluation, **kwargs):
+                    self.assertEqual(kwargs["step"], 4)
+                    torch.testing.assert_close(torch.load(evaluation.model_path, weights_only=True), original_weights)
+                    events.append("validation")
+                    return {"baseline": SimpleNamespace(
+                        tournaments=1, resolved_tournaments=1, normalized_placement_score=0.8, step=4,
+                    )}
+
+                def continued_run(runtime):
+                    self.assertEqual(events, ["interrupted", "validation"])
+                    events.append("training")
+                    runtime._env_step = 1
+                    return SimpleNamespace(train_step=1, best_reward=0.0)
+
+                resumed = make_trainer("resumed", resume_path=checkpoint)
+                run(resumed, continued_run, repeated_evaluation)
+                completed = resumed.checkpoint_dir / "training_state_latest.pth"
+                state = torch.load(completed, weights_only=True)
+                self.assertEqual(state["completed_env_steps"], 4)
+                self.assertEqual(state["evaluation_schedule"], {"interval": 4, "next_step": 8})
+                self.assertAlmostEqual(state["best_validation_score"], 0.8)
+                self.assertEqual(state["best_checkpoint"]["origin"]["step"], 4)
+
+                def already_validated_run(runtime):
+                    self.assertEqual(events, ["interrupted", "validation", "training"])
+                    runtime._env_step = 1
+                    return SimpleNamespace(train_step=1, best_reward=0.0)
+
+                already_validated = make_trainer("completed", resume_path=completed)
+                run(already_validated, already_validated_run,
+                    lambda *args, **kwargs: self.fail("Nie powtarzamy zakończonej walidacji"))
+
     def test_legacy_best_requires_matching_run_and_hash(self):
         trainer = BasePokerTrainer.__new__(BasePokerTrainer)
         source = self.root / "source"

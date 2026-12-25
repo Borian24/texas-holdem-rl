@@ -143,8 +143,6 @@ class IQNPokerTrainer(BasePokerTrainer):
             else:
                 self.starting_step = int(self.requested_start_step)
 
-            interval = self.evaluation_interval_steps
-            self.next_evaluation_step = (self.starting_step // interval + 1) * interval
             print(f"Wznowiono IQN od kroku {self.starting_step:,} z '{self.resume_path}'.")
 
         if self.training_phase == 2:
@@ -168,6 +166,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
         self.prepare_phase2_baseline(policy_learner, resume_payload)
 
+        self.initialize_evaluation_schedule(resume_payload)
         self.initialize_historical_schedule(config.IQN_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
@@ -211,7 +210,6 @@ class IQNPokerTrainer(BasePokerTrainer):
         def train_fn(epoch, env_step):
             nonlocal next_checkpoint_step
             global_step = self.starting_step + env_step
-            evaluation_due = global_step >= self.next_evaluation_step
             eps = get_current_epsilon(global_step, self.epsilon_tau)
             algorithm.policy.set_eps_training(eps)
 
@@ -222,30 +220,7 @@ class IQNPokerTrainer(BasePokerTrainer):
 
             self.refresh_historical_pool(global_step, net_learner)
 
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    algorithm,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
-
-            self.run_periodic_evaluation(
-                env_step=global_step,
-                learner_policy=algorithm.policy,
-            )
-
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    algorithm,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
+            self.run_checkpointed_validation(algorithm, global_step, epsilon_tau=self.epsilon_tau, epsilon=eps)
 
             if global_step >= next_checkpoint_step:
                 path = self.checkpoint_dir / f"training_state_step_{global_step:09d}.pth"
@@ -288,7 +263,18 @@ class IQNPokerTrainer(BasePokerTrainer):
             params=trainer_params,
         )
         try:
+            self.run_checkpointed_validation(
+                algorithm, self.starting_step, epsilon_tau=self.epsilon_tau,
+                epsilon=get_current_epsilon(self.starting_step, self.epsilon_tau),
+            )
             result = runtime_trainer.run()
+            final_step = self.starting_step + result.train_step
+            ensure_finite_model(net_learner, final_step)
+            self.refresh_historical_pool(final_step, net_learner)
+            self.run_checkpointed_validation(
+                algorithm, final_step, epsilon_tau=self.epsilon_tau,
+                epsilon=get_current_epsilon(final_step, self.epsilon_tau),
+            )
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(net_learner, interrupted_step)
@@ -313,11 +299,6 @@ class IQNPokerTrainer(BasePokerTrainer):
             return
             
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
-        final_step = self.starting_step + result.train_step
-        ensure_finite_model(net_learner, final_step)
-        self.refresh_historical_pool(final_step, net_learner)
-        self.run_periodic_evaluation(env_step=final_step, learner_policy=algorithm.policy)
-        self.run_final_evaluation(learner_policy=algorithm.policy, env_step=final_step)
         
         eps = get_current_epsilon(final_step, self.epsilon_tau)
         self.save_training_checkpoint(
@@ -328,6 +309,7 @@ class IQNPokerTrainer(BasePokerTrainer):
             epsilon_tau=self.epsilon_tau,
             epsilon=eps,
         )
+        self.run_final_evaluation(learner_policy=algorithm.policy, env_step=final_step)
         writer.flush()
         writer.close()
 

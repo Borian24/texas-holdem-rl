@@ -143,12 +143,6 @@ class DQNPokerTrainer(BasePokerTrainer):
             else:
                 self.starting_step = int(self.requested_start_step)
 
-            # Następna ewaluacja przypada na pierwszy pełny próg po kroku, z
-            # którego kontynuujemy; nie powtarzamy raportu dla starego modelu.
-            interval = self.evaluation_interval_steps
-            self.next_evaluation_step = (
-                self.starting_step // interval + 1
-            ) * interval
             print(
                 f"Wznowiono DQN od kroku {self.starting_step:,} z "
                 f"'{self.resume_path}'."
@@ -170,6 +164,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             self.restore_tournament_seed_states(resume_payload)
             self.restore_best_checkpoint(resume_payload)
 
+        self.initialize_evaluation_schedule(resume_payload)
         self.initialize_historical_schedule(config.DQN_FULL_STATE_INTERVAL_DECISIONS, resume_payload)
         self.restore_decision_budget(resume_payload)
         self.record_training_session(resume_payload, transfer_step=transfer_step)
@@ -238,37 +233,7 @@ class DQNPokerTrainer(BasePokerTrainer):
             ensure_finite_model(net_learner, global_step)
             self.refresh_historical_pool(global_step, net_learner)
 
-            # Stan do wznowienia zapisujemy przed czasochłonną ewaluacją. Jeśli
-            # komputer zostanie wyłączony w jej trakcie, nie tracimy ostatnich
-            # pełnego interwału decyzji treningowych.
-            evaluation_due = global_step >= self.next_evaluation_step
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
-
-            self.run_periodic_evaluation(
-                env_step=global_step,
-                learner_policy=dqn_learner.policy,
-            )
-
-            # Po udanej ewaluacji zapisujemy stan ponownie, aby zawierał także
-            # nowy najlepszy wynik. Pierwszy zapis powyżej pozostaje awaryjną
-            # kopią na wypadek przerwania samej ewaluacji.
-            if evaluation_due:
-                self.save_training_checkpoint(
-                    dqn_learner,
-                    global_step,
-                    self.checkpoint_dir / "training_state_latest.pth",
-                    best_validation_score=self.best_validation_score,
-                    epsilon_tau=self.epsilon_tau,
-                    epsilon=eps,
-                )
+            self.run_checkpointed_validation(dqn_learner, global_step, epsilon_tau=self.epsilon_tau, epsilon=eps)
 
             # Pełny, nienadpisywany stan co 10 epok pozwala wybrać konkretny
             # punkt startowy kolejnej fazy. Zapis następuje po ewaluacji, więc
@@ -324,7 +289,18 @@ class DQNPokerTrainer(BasePokerTrainer):
             params=trainer_params,
         )
         try:
+            self.run_checkpointed_validation(
+                dqn_learner, self.starting_step, epsilon_tau=self.epsilon_tau,
+                epsilon=phase_one_epsilon(self.starting_step, self.epsilon_tau),
+            )
             result = runtime_trainer.run()
+            final_step = self.starting_step + result.train_step
+            ensure_finite_model(net_learner, final_step)
+            self.refresh_historical_pool(final_step, net_learner)
+            self.run_checkpointed_validation(
+                dqn_learner, final_step, epsilon_tau=self.epsilon_tau,
+                epsilon=phase_one_epsilon(final_step, self.epsilon_tau),
+            )
         except KeyboardInterrupt:
             interrupted_step = self.starting_step + runtime_trainer._env_step
             ensure_finite_model(net_learner, interrupted_step)
@@ -355,20 +331,6 @@ class DQNPokerTrainer(BasePokerTrainer):
             print(f"[ZAPIS] Stan do wznowienia: {self.checkpoint_dir / 'training_state_latest.pth'}")
             return
         print(f"\n=== Trening Zakończony ===\nNajlepsza nagroda: {result.best_reward}")
-        # Callback treningowy działa przed kolekcją, dlatego ostatni próg
-        # planowanej liczby decyzji obsługujemy jawnie po zwróceniu statystyk.
-        # Zapewnia to checkpoint i walidację również na końcu fazy.
-        final_step = self.starting_step + result.train_step
-        ensure_finite_model(net_learner, final_step)
-        self.refresh_historical_pool(final_step, net_learner)
-        self.run_periodic_evaluation(
-            env_step=final_step,
-            learner_policy=dqn_learner.policy,
-        )
-        self.run_final_evaluation(
-            learner_policy=dqn_learner.policy,
-            env_step=final_step,
-        )
         
         eps = phase_one_epsilon(final_step, self.epsilon_tau)
             
@@ -379,6 +341,10 @@ class DQNPokerTrainer(BasePokerTrainer):
             best_validation_score=self.best_validation_score,
             epsilon_tau=self.epsilon_tau,
             epsilon=eps,
+        )
+        self.run_final_evaluation(
+            learner_policy=dqn_learner.policy,
+            env_step=final_step,
         )
         writer.flush()
         writer.close()

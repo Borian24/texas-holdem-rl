@@ -1,6 +1,8 @@
 """Warunki walidacji pozostają zgodne przy pełnym wznowieniu rankingu."""
 
 from pathlib import Path
+from hashlib import sha256
+from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -71,3 +73,47 @@ class ValidationResumeTests(unittest.TestCase):
         self.payload["training_session"]["previous_session_id"] = "earlier-session"
         with self.assertRaisesRegex(ValueError, "ranking z kilku sesji"):
             self.trainer._validate_experiment_config(self.payload)
+
+    def test_schedule_restores_pending_and_completed_thresholds(self):
+        self.trainer.starting_step = 110
+        self.trainer.evaluation_interval_steps = 50
+        for next_step in (100, 150):
+            with self.subTest(next_step=next_step):
+                self.payload["evaluation_schedule"] = {"interval": 50, "next_step": next_step}
+                self.trainer.initialize_evaluation_schedule(self.payload)
+                self.assertEqual(self.trainer.next_evaluation_step, next_step)
+        self.payload["evaluation_schedule"] = {"interval": 25, "next_step": 125}
+        with self.assertRaisesRegex(ValueError, "interwał walidacji"):
+            self.trainer.initialize_evaluation_schedule(self.payload)
+        self.payload.pop("evaluation_schedule")
+        self.trainer.initialize_evaluation_schedule(self.payload)
+        self.assertEqual(self.trainer.next_evaluation_step, 100)
+        self.trainer.initialize_evaluation_schedule({"weights": True})
+        self.assertEqual(self.trainer.next_evaluation_step, 150)
+
+    def test_interruption_after_ranking_update_restores_last_committed_ranking(self):
+        trainer = self.trainer
+        trainer.next_evaluation_step = 100
+        trainer.best_validation_score = 0.65
+        with TemporaryDirectory() as directory:
+            trainer.checkpoint_dir = Path(directory)
+            old_weights = b"previous best"
+            previous = {"weights": old_weights, "origin": {"sha256": sha256(old_weights).hexdigest(), "step": 50}}
+            trainer._write_best_checkpoint(previous)
+            candidate_weights = b"candidate"
+            candidate = {"weights": candidate_weights, "origin": {"sha256": sha256(candidate_weights).hexdigest(), "step": 100}}
+            algorithm = SimpleNamespace(policy=torch.nn.Linear(2, 1))
+
+            def validation(**kwargs):
+                trainer._write_best_checkpoint(candidate)
+                trainer.best_validation_score = 0.9
+                trainer.next_evaluation_step = 150
+
+            with patch.object(trainer, "run_periodic_evaluation", side_effect=validation), \
+                    patch.object(trainer, "save_training_checkpoint", side_effect=[None, KeyboardInterrupt]):
+                with self.assertRaises(KeyboardInterrupt):
+                    trainer.run_checkpointed_validation(algorithm, 100)
+            self.assertEqual(trainer.next_evaluation_step, 100)
+            self.assertEqual(trainer.best_validation_score, 0.65)
+            self.assertEqual(trainer._best_checkpoint, previous)
+            self.assertEqual((trainer.checkpoint_dir / "best.pth").read_bytes(), old_weights)
