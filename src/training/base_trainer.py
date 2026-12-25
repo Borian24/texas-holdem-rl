@@ -22,7 +22,9 @@ from checkpoints import load_policy_state
 from experiment_provenance import (
     atomic_write, config_snapshot, evaluation_settings, file_sha256, runtime_provenance, write_json,
 )
-from evaluation.evaluator import INDEPENDENT_ROTATIONS, resolve_rotation_scheme, summarize_evaluation
+from evaluation.evaluator import (
+    INDEPENDENT_ROTATIONS, resolve_rotation_scheme, summarize_evaluation, summarize_report_evaluation,
+)
 from environment import TexasHoldemTournament
 from paths import algorithm_checkpoint_dir, ensure_output_directories
 from seeding import SEED_SCHEME_VERSION
@@ -952,14 +954,19 @@ class BasePokerTrainer:
                     self.tensorboard_writer.add_scalar(f"{prefix}/{name}", value, step)
 
         if results:
-            summary = summarize_evaluation(results, tuple(results))
+            summary = summarize_report_evaluation(results, stage)
             prefix = f"evaluation/{stage}/summary"
-
             summary_metrics = {
-                "macro_nps": summary.macro_nps,
-                "worst_case_nps": summary.worst_case_nps,
-                "nps_std": summary.nps_std,
-                "complete": int(summary.complete),
+                "macro_nps": summary["macro_nps"],
+                "worst_case_nps": summary["worst_case_nps"],
+                "nps_std": summary["nps_std"],
+                "complete": int(summary["complete"]) if summary["macro_nps_suites"] else None,
+                "baseline_nps": summary["baseline_nps"],
+                "baseline_complete": (int(summary["baseline_complete"])
+                                      if summary["baseline_complete"] is not None else None),
+                "selection_macro_nps": summary.get("selection_macro_nps"),
+                "selection_complete": (int(summary["selection_complete"])
+                                       if summary.get("selection_complete") is not None else None),
             }
 
             for name, value in summary_metrics.items():

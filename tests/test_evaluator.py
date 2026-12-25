@@ -5,8 +5,11 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta
+from dataclasses import replace
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import UUID, uuid4
 from types import SimpleNamespace
 
@@ -16,9 +19,11 @@ import config
 from evaluation.evaluator import (
     BasePokerEvaluator,
     EvaluationAccumulator,
+    summarize_report_evaluation,
 )
 from evaluation.evaluator_ppo import PPOEvaluator
 from observation import schema
+from training.base_trainer import BasePokerTrainer
 
 
 class EvaluationAccumulatorTests(unittest.TestCase):
@@ -134,6 +139,38 @@ class EvaluationOpponentTests(unittest.TestCase):
         self.assertEqual(action, schema.ACTION_CHECK_CALL)
 
 
+class ComparableSummaryTests(unittest.TestCase):
+    @staticmethod
+    def result(score, resolved=200):
+        return SimpleNamespace(normalized_placement_score=score, resolved_tournaments=resolved, tournaments=200)
+
+    def test_baseline_does_not_change_common_metrics(self):
+        common = {"random": self.result(0.6), "passive": self.result(0.4), "mixed": self.result(0.8)}
+        for baseline in (self.result(0.1), self.result(0.9), self.result(None, resolved=0)):
+            with self.subTest(baseline=baseline):
+                summary = summarize_report_evaluation({**common, "baseline": baseline}, "final_best")
+                self.assertAlmostEqual(summary["macro_nps"], 0.6)
+                self.assertAlmostEqual(summary["worst_case_nps"], 0.4)
+                self.assertAlmostEqual(summary["nps_std"], np.std([0.6, 0.4, 0.8]))
+                self.assertEqual(summary["macro_nps_suites"], list(common))
+                self.assertTrue(summary["complete"])
+                self.assertEqual(summary["total_tournaments"], 600)
+                self.assertEqual(summary["baseline_nps"], baseline.normalized_placement_score)
+                self.assertEqual(summary["baseline_resolved_tournaments"], baseline.resolved_tournaments)
+                self.assertNotIn("selection_macro_nps", summary)
+
+    def test_baseline_only_and_selection_report(self):
+        summary = summarize_report_evaluation({"baseline": self.result(0.8)}, "final_last")
+        self.assertIsNone(summary["macro_nps"])
+        self.assertEqual(summary["macro_nps_suites"], [])
+        self.assertEqual(summary["baseline_nps"], 0.8)
+        summary = summarize_report_evaluation({"random": self.result(0.4), "baseline": self.result(0.8)}, "validation")
+        self.assertEqual(summary["macro_nps"], 0.4)
+        self.assertAlmostEqual(summary["selection_macro_nps"], 0.6)
+        self.assertEqual(summary["selection_macro_nps_suites"], ["random", "baseline"])
+        self.assertTrue(summary["selection_complete"])
+
+
 class ReportTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -152,6 +189,35 @@ class ReportTests(unittest.TestCase):
     def rows(self):
         with (self.root / "evaluations_v4.csv").open(newline="", encoding="utf-8") as file:
             return list(csv.DictReader(file))
+
+    def test_final_report_and_tensorboard_separate_baseline(self):
+        template = self.evaluator.evaluate(suites=("random",), learner_mode="random", save_report=False)["random"]
+        results = {
+            name: replace(template, stage="final_best", opponent_suite=name, normalized_placement_score=score,
+                          tournaments=200, resolved_tournaments=200, tournament_trials=[])
+            for name, score in (("random", 0.4), ("passive", 0.6), ("baseline", 0.9))
+        }
+        self.evaluator._save_report(results, stage="final_best", step=0)
+        summary_path, = self.root.glob("*_summary.json")
+        summary = json.loads(summary_path.read_text())
+        self.assertEqual(summary["suites"], ["random", "passive", "baseline"])
+        self.assertEqual(summary["macro_nps_suites"], ["random", "passive"])
+        self.assertAlmostEqual(summary["macro_nps"], 0.5)
+        self.assertAlmostEqual(summary["baseline_nps"], 0.9)
+        self.assertEqual(summary["total_tournaments"], 400)
+        self.assertEqual(summary["baseline_total_tournaments"], 200)
+        self.assertEqual(len(self.rows()), 3)
+
+        trainer = BasePokerTrainer.__new__(BasePokerTrainer)
+        trainer.tensorboard_writer = Mock()
+        trainer._log_evaluation_to_tensorboard(results, "final_best", 0)
+        scalar = trainer.tensorboard_writer.add_scalar
+        scalar.assert_any_call("evaluation/final_best/summary/macro_nps", 0.5, 0)
+        scalar.assert_any_call("evaluation/final_best/summary/baseline_nps", 0.9, 0)
+        with redirect_stdout(StringIO()) as output:
+            self.evaluator._print_results(results, stage="final_best")
+        self.assertIn("Macro-NPS (wspólni rywale): 0.5000", output.getvalue())
+        self.assertIn("Baseline NPS: 0.9000", output.getvalue())
 
     def test_invalid_suites_fail_before_loading_playing_or_saving(self):
         for suites, message in (

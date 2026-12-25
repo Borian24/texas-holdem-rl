@@ -261,6 +261,37 @@ def summarize_evaluation(results: dict[str, EvaluationResult], suites: tuple[str
         total_tournaments=total,
     )
 
+def summarize_report_evaluation(results: dict[str, EvaluationResult], stage: str) -> dict:
+    """Wspólny wynik porównawczy oraz niezależny wynik przeciwko własnej bazie."""
+    if not results:
+        raise ValueError("Nie można podsumować pustej ewaluacji.")
+
+    common_suites = tuple(suite for suite in results if suite != "baseline")
+    common = (
+        summarize_evaluation(results, common_suites) if common_suites
+        else EvaluationSummary(None, None, None, False, 0, 0)
+    )
+    baseline = summarize_evaluation(results, ("baseline",)) if "baseline" in results else None
+    summary = {
+        **asdict(common),
+        "macro_nps_suites": list(common_suites),
+        "baseline_nps": baseline.macro_nps if baseline is not None else None,
+        "baseline_complete": baseline.complete if baseline is not None else None,
+        "baseline_resolved_tournaments": baseline.resolved_tournaments if baseline is not None else None,
+        "baseline_total_tournaments": baseline.total_tournaments if baseline is not None else None,
+    }
+
+    # Jeśli eksperyment jawnie używa również własnej bazy do wyboru best.pth,
+    # pokaż ten wynik osobno. Macro-NPS w raporcie pozostaje porównywalny,
+    # a konfiguracja rankingu treningowego zachowuje dotychczasowe znaczenie.
+    if baseline is not None and stage in {"validation", "baseline_phase1", "baseline_untrained", "baseline_resumed"}:
+        selection = summarize_evaluation(results, tuple(results))
+        summary["selection_macro_nps"] = selection.macro_nps
+        summary["selection_macro_nps_suites"] = list(results)
+        summary["selection_complete"] = selection.complete
+    return summary
+
+
 class EvaluationAccumulator:
     """Zbiera surowe zdarzenia, a po serii wylicza stabilne metryki."""
 
@@ -747,7 +778,7 @@ class BasePokerEvaluator:
                         },
                     },
                 )
-        self._print_results(results)
+        self._print_results(results, stage=stage)
         if save_report:
             print(f"Raporty ({evaluation_id}): {self.report_dir / CSV_NAME}\n")
         return results
@@ -956,7 +987,7 @@ class BasePokerEvaluator:
         overwrite: bool = False,
         provenance: dict | None = None,
     ) -> None:
-        summary = summarize_evaluation(results, tuple(results))
+        summary = summarize_report_evaluation(results, stage)
         first = next(iter(results.values()))
 
         summary_payload = {
@@ -975,9 +1006,10 @@ class BasePokerEvaluator:
             "action_sizing_version": config.ACTION_SIZING_VERSION,
             "reward_mode": config.REWARD_MODE,
             "placement_reward_weight": config.PLACEMENT_REWARD_WEIGHT,
-            "selection_metric": config.CHECKPOINT_SELECTION_METRIC,
+            "selection_metric": ("selection_macro_nps" if "selection_macro_nps" in summary
+                                 else config.CHECKPOINT_SELECTION_METRIC),
             "provenance": provenance,
-            **asdict(summary),
+            **summary,
         }
 
         save_reports(
@@ -1017,7 +1049,7 @@ class BasePokerEvaluator:
         )
 
     @staticmethod
-    def _print_results(results: dict[str, EvaluationResult]) -> None:
+    def _print_results(results: dict[str, EvaluationResult], stage: str = "manual") -> None:
         print("\n=== WYNIKI EWALUACJI ===")
 
         for suite, result in results.items():
@@ -1038,17 +1070,26 @@ class BasePokerEvaluator:
             )
 
         if results:
-            summary = summarize_evaluation(results, tuple(results))
+            summary = summarize_report_evaluation(results, stage)
 
-            if summary.macro_nps is not None:
+            if summary["macro_nps"] is not None:
                 print(
-                    f"\nMacro-NPS: {summary.macro_nps:.4f} | "
-                    f"Worst-case NPS: {summary.worst_case_nps:.4f} | "
-                    f"NPS SD: {summary.nps_std:.4f} | "
-                    f"Resolved: {summary.resolved_tournaments}/{summary.total_tournaments}"
+                    f"\nMacro-NPS (wspólni rywale): {summary['macro_nps']:.4f} | "
+                    f"Worst-case NPS: {summary['worst_case_nps']:.4f} | "
+                    f"NPS SD: {summary['nps_std']:.4f} | "
+                    f"Resolved: {summary['resolved_tournaments']}/{summary['total_tournaments']}"
                 )
+            if "baseline" in results:
+                score = summary["baseline_nps"]
+                nps = f"{score:.4f}" if score is not None else "n/d"
+                print(f"Baseline NPS: {nps} | Resolved: {summary['baseline_resolved_tournaments']}/"
+                      f"{summary['baseline_total_tournaments']}")
+            if summary.get("selection_macro_nps") is not None:
+                print(f"Macro-NPS rankingu walidacji: {summary['selection_macro_nps']:.4f}")
 
-            if not summary.complete:
-                print("[UWAGA] Panel zawiera nierozstrzygnięte wyniki.")
+            if summary["macro_nps_suites"] and not summary["complete"]:
+                print("[UWAGA] Panel wspólnych rywali zawiera nierozstrzygnięte wyniki.")
+            if summary["baseline_complete"] is False:
+                print("[UWAGA] Panel baseline zawiera nierozstrzygnięte wyniki.")
 
         print()
